@@ -235,6 +235,7 @@ python3 scripts/migrate.py --source <USER_ID> --yes --restart
 | 数据类型 | 存储位置 | 隔离方式 | 是否迁移 | 迁移策略 |
 |:---|:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | `user_id` 字段 | ✅ | UPDATE user_id |
+| **分组（spaces）** | `workbuddy.db` spaces 表（+ `space_folders`） | `user_id` 字段 | ✅ **v1.8.0 新增** | UPDATE user_id；与目标账号同名时合并（会话 `space_id` 改指目标分组、`space_folders` 并入、源分组软删） |
 | 长期记忆 Memory | `~/.workbuddy/memory/{uid}_memory.md` | 按文件名 | ✅ | 追加去重合并 |
 | Connector 连接器配置 | `~/.workbuddy/connectors/{uid}/mcp.json` | 按子目录 | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | 按 `convmsg:{uid}` 记账 | ✅ **v1.6.3 新增** | 删除旧账号的映射行，让 EdgeSync 按新账号通道重传（回滚时从备份还原） |
@@ -615,6 +616,23 @@ workbuddy-account-migrate/
 | 正文 id 改写范围 | 只改写 `"sessionId":"..."` 字段值。消息正文里引用到的旧 id（日志、路径）保持原样——那是用户可见内容，不应被改 |
 
 ### 更新日志
+
+#### v1.8.0 (2026-12-15)
+
+**新增：迁移分组（spaces）归属，修复 issue #15「整账号迁移分组问题」**
+
+- **症状**：整账号迁移后左侧分组和会话都正常显示，但「新建任务 → 选择分组」里
+  没有迁移过来的分组名称。
+- **根因**：`spaces` 表带 `user_id`，而迁移只改 `sessions.user_id`。左侧会话按
+  `sessions.space_id` 关联渲染所以看得到；按 `spaces.user_id` 过滤的入口看不到。
+  实测某机器 22 个分组里 21 个仍挂在旧账号下，178 条会话指向旧账号的分组。
+- **修复**：新增 `migrate_spaces()` —— ①整体改写 `spaces.user_id`（`sessions.space_id`
+  不用动，指向 `spaces.id`，分组换主人会话自然跟着走）②源与目标同名时合并：会话
+  `space_id` 改指目标分组、`space_folders` 路径并入（目标已有同 path 则删源行，避免重复）、
+  `last_activity_at` 取较新、源分组软删（`deleted_at` 写入毫秒时间戳，哨兵 -1 = 未删除）
+  ③迁移前后 WAL checkpoint + 另开只读连接复核源账号归零与悬挂 `space_id`。
+- **兼容**：库里没有 `spaces` 表（旧版本客户端）时自动跳过，不影响原有流程。
+- **诊断**：`--diagnose` 账号分布表新增 `Spaces` 列。
 
 #### v1.7.1 (2026-11-09)
 
