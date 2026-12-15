@@ -634,6 +634,16 @@ workbuddy-account-migrate/
 - **兼容**：库里没有 `spaces` 表（旧版本客户端）时自动跳过，不影响原有流程。
 - **诊断**：`--diagnose` 账号分布表新增 `Spaces` 列。
 
+**改进：账号列表显示昵称（issue #14）**
+
+- `--diagnose` 账号分布表与交互式向导的账号列表，对**客户端当前登录的账号**标注昵称
+  （读 `storage/skeleton/account-snapshot.json` → `primary.nickname`）。
+- 其余账号仍显示 uid，并明确提示「本地无昵称缓存」—— 实测本地确实没有历史账号的昵称来源
+  （`account-snapshot.json` 只记录 `primary`；`storage/user-<uid>/expert.json` 无账号信息；
+  `storage/user-<uid>-personal/` 下的 UI 缓存只有技能/专家的 `displayName`/`avatarUrl`；
+  `auth/workbuddy-desktop.info` 是 `$wbEncrypted` 密文；日志里只出现过当前账号的 `nickname`）。
+  这条提示是为了避免「脚本没读」和「本地真没有」被混为一谈。
+
 #### v1.7.1 (2026-11-09)
 
 **修复：双版本同装时自动探测静默选中国际版，导致诊断得出「无需迁移」的错误结论**

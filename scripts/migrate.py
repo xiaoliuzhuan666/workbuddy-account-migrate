@@ -666,10 +666,16 @@ def diagnose():
         conn_str = f"{ci.get('mcp_servers', 0)}mcp/{ci.get('connector_states', 0)}conn" if ci else "-"
         spc = space_counts.get(uid, 0)
         spc_str = str(spc) if spc else "-"
-        is_current = "✅" if uid == current_uid else ""
-        print(f"{uid:<40} {sc:>8} {spc_str:>7} {ms_str:>10} {conn_str:>12} {is_current:>4}")
+        if uid == current_uid:
+            # 只有当前登录账号能读到昵称（account-snapshot.json 只记录 primary）
+            is_current = f"✅ 「{nick}」" if nick else "✅"
+        else:
+            is_current = ""
+        print(f"{uid:<40} {sc:>8} {spc_str:>7} {ms_str:>10} {conn_str:>12}  {is_current}")
 
     print(f"\n总计: {len(all_uids)} 个账号")
+    print("  ℹ️  只有客户端当前登录的账号能读到昵称（account-snapshot.json 只记录 primary 账号）；")
+    print("     其余账号本地没有昵称缓存，只能显示 uid —— 不是脚本没读，是本地确实没有。")
     print()
 
     # 双版本同装：本表只覆盖其中一个版本，必须把另一个也亮出来，
@@ -2326,14 +2332,20 @@ def interactive_migrate(skip_edition_prompt=False, skip_confirm=False,
     print("  " + "-" * 72)
     for i, uid in enumerate(all_uids, 1):
         sc, ms_str, conn_str = format_uid(uid)
-        mark = "  ← 客户端登录态（面板按它过滤）" if uid == client_uid else ""
+        if uid == client_uid:
+            _nick = get_client_login_nickname()
+            mark = ("  ← 客户端登录态（面板按它过滤）"
+                    f"{('  「' + _nick + '」') if _nick else ''}")
+        else:
+            mark = ""
         print(f"  {i:<4} {uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12}{mark}")
 
     if client_uid:
         nick = get_client_login_nickname()
         print(f"\n  ℹ️  客户端登录态 = {client_uid}{('  「' + nick + '」') if nick else ''}")
         print("     左侧会话列表按它过滤，**目标账号通常就选带这个标记的那个**；")
-        print("     选成别的 uid，迁完重启后面板依旧看不到数据。\n")
+        print("     选成别的 uid，迁完重启后面板依旧看不到数据。")
+        print("     其余账号本地没有昵称缓存（account-snapshot.json 只记录 primary 账号），只能显示 uid。\n")
     else:
         print("\n  ⚠️  读不到客户端登录态（account-snapshot.json 不存在），请按实际登录状态选择。\n")
 
