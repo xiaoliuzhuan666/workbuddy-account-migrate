@@ -131,8 +131,13 @@ WorkBuddy 账号迁移向导
 
   序号   user_id                                  Sessions     Memory   Connectors
   ------------------------------------------------------------------------
-  1      abc12345-6789-...                              18     13.0KB  17mcp/6conn
+  1      abc12345-6789-...                              18     13.0KB  17mcp/6conn  ← 客户端登录态（面板按它过滤）  「张三」
   2      def67890-1234-...                               7      5.1KB  17mcp/4conn
+
+  ℹ️  客户端登录态 = abc12345-6789-...  「张三」
+     左侧会话列表按它过滤，**目标账号通常就选带这个标记的那个**；
+     选成别的 uid，迁完重启后面板依旧看不到数据。
+     其余账号本地没有昵称缓存（account-snapshot.json 只记录 primary 账号），只能显示 uid。
 
 请选择【目标账号】（接收数据的账号，输入序号）: 1
 ```
@@ -235,6 +240,7 @@ python3 scripts/migrate.py --source <USER_ID> --yes --restart
 | 数据类型 | 存储位置 | 隔离方式 | 是否迁移 | 迁移策略 |
 |:---|:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | `user_id` 字段 | ✅ | UPDATE user_id |
+| **分组（spaces）** | `workbuddy.db` spaces 表（+ `space_folders`） | `user_id` 字段 | ✅ **v1.8.0 新增** | UPDATE user_id；与目标账号同名时合并（会话 `space_id` 改指目标分组、`space_folders` 并入、源分组软删） |
 | 长期记忆 Memory | `~/.workbuddy/memory/{uid}_memory.md` | 按文件名 | ✅ | 追加去重合并 |
 | Connector 连接器配置 | `~/.workbuddy/connectors/{uid}/mcp.json` | 按子目录 | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | 按 `convmsg:{uid}` 记账 | ✅ **v1.6.3 新增** | 删除旧账号的映射行，让 EdgeSync 按新账号通道重传（回滚时从备份还原） |
@@ -615,6 +621,33 @@ workbuddy-account-migrate/
 | 正文 id 改写范围 | 只改写 `"sessionId":"..."` 字段值。消息正文里引用到的旧 id（日志、路径）保持原样——那是用户可见内容，不应被改 |
 
 ### 更新日志
+
+#### v1.8.0 (2026-12-15)
+
+**新增：迁移分组（spaces）归属，修复 issue #15「整账号迁移分组问题」**
+
+- **症状**：整账号迁移后左侧分组和会话都正常显示，但「新建任务 → 选择分组」里
+  没有迁移过来的分组名称。
+- **根因**：`spaces` 表带 `user_id`，而迁移只改 `sessions.user_id`。左侧会话按
+  `sessions.space_id` 关联渲染所以看得到；按 `spaces.user_id` 过滤的入口看不到。
+  实测某机器 22 个分组里 21 个仍挂在旧账号下，178 条会话指向旧账号的分组。
+- **修复**：新增 `migrate_spaces()` —— ①整体改写 `spaces.user_id`（`sessions.space_id`
+  不用动，指向 `spaces.id`，分组换主人会话自然跟着走）②源与目标同名时合并：会话
+  `space_id` 改指目标分组、`space_folders` 路径并入（目标已有同 path 则删源行，避免重复）、
+  `last_activity_at` 取较新、源分组软删（`deleted_at` 写入毫秒时间戳，哨兵 -1 = 未删除）
+  ③迁移前后 WAL checkpoint + 另开只读连接复核源账号归零与悬挂 `space_id`。
+- **兼容**：库里没有 `spaces` 表（旧版本客户端）时自动跳过，不影响原有流程。
+- **诊断**：`--diagnose` 账号分布表新增 `Spaces` 列。
+
+**改进：账号列表显示昵称（issue #14）**
+
+- `--diagnose` 账号分布表与交互式向导的账号列表，对**客户端当前登录的账号**标注昵称
+  （读 `storage/skeleton/account-snapshot.json` → `primary.nickname`）。
+- 其余账号仍显示 uid，并明确提示「本地无昵称缓存」—— 实测本地确实没有历史账号的昵称来源
+  （`account-snapshot.json` 只记录 `primary`；`storage/user-<uid>/expert.json` 无账号信息；
+  `storage/user-<uid>-personal/` 下的 UI 缓存只有技能/专家的 `displayName`/`avatarUrl`；
+  `auth/workbuddy-desktop.info` 是 `$wbEncrypted` 密文；日志里只出现过当前账号的 `nickname`）。
+  这条提示是为了避免「脚本没读」和「本地真没有」被混为一谈。
 
 #### v1.7.1 (2026-11-09)
 

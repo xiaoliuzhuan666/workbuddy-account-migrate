@@ -55,6 +55,7 @@ if platform.system() == "Windows":
 
 import shutil
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -650,11 +651,12 @@ def diagnose():
     session_counts = get_session_counts()
     memory_sizes = get_memory_sizes()
     connector_info = get_connector_info()
+    space_counts = get_space_counts()
 
     print(f"\n当前登录（本次判定）: {current_uid}\n")
 
-    print(f"{'user_id':<40} {'Sessions':>8} {'Memory':>10} {'Connectors':>12} {'当前':>4}")
-    print("-" * 80)
+    print(f"{'user_id':<40} {'Sessions':>8} {'Spaces':>7} {'Memory':>10} {'Connectors':>12} {'当前':>4}")
+    print("-" * 88)
 
     for uid in all_uids:
         sc = session_counts.get(uid, 0)
@@ -662,10 +664,18 @@ def diagnose():
         ms_str = f"{ms / 1024:.1f}KB" if ms > 0 else "-"
         ci = connector_info.get(uid, {})
         conn_str = f"{ci.get('mcp_servers', 0)}mcp/{ci.get('connector_states', 0)}conn" if ci else "-"
-        is_current = "✅" if uid == current_uid else ""
-        print(f"{uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12} {is_current:>4}")
+        spc = space_counts.get(uid, 0)
+        spc_str = str(spc) if spc else "-"
+        if uid == current_uid:
+            # 只有当前登录账号能读到昵称（account-snapshot.json 只记录 primary）
+            is_current = f"✅ 「{nick}」" if nick else "✅"
+        else:
+            is_current = ""
+        print(f"{uid:<40} {sc:>8} {spc_str:>7} {ms_str:>10} {conn_str:>12}  {is_current}")
 
     print(f"\n总计: {len(all_uids)} 个账号")
+    print("  ℹ️  只有客户端当前登录的账号能读到昵称（account-snapshot.json 只记录 primary 账号）；")
+    print("     其余账号本地没有昵称缓存，只能显示 uid —— 不是脚本没读，是本地确实没有。")
     print()
 
     # 双版本同装：本表只覆盖其中一个版本，必须把另一个也亮出来，
@@ -1360,6 +1370,177 @@ def reset_cloud_mapping(source_uid, backup_dir=None):
     return total_deleted, touched
 
 
+def get_space_counts():
+    """获取各 user_id 的分组（spaces）数量
+
+    旧版本客户端没有 spaces 表，此时返回空字典，调用方按「无分组数据」处理。
+    """
+    counts = {}
+    if not DB_PATH.exists():
+        return counts
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='spaces'")
+        if not cur.fetchone():
+            return counts
+        cur.execute(
+            "SELECT user_id, COUNT(*) FROM spaces"
+            " WHERE user_id IS NOT NULL AND deleted_at = -1 GROUP BY user_id"
+        )
+        for row in cur.fetchall():
+            counts[row[0]] = row[1]
+    except sqlite3.OperationalError as e:
+        global _DB_UNREADABLE_WARNED
+        if not _DB_UNREADABLE_WARNED:
+            print(f"  ⚠️  无法读取数据库（分组统计可能不完整）：{e}")
+            _DB_UNREADABLE_WARNED = True
+    finally:
+        if conn is not None:
+            conn.close()
+    return counts
+
+
+def _table_has_column(cur, table, column):
+    try:
+        return any(r[1] == column for r in cur.execute(f"PRAGMA table_info({table})"))
+    except sqlite3.OperationalError:
+        return False
+
+
+def migrate_spaces(source_uid, target_uid):
+    """迁移分组（spaces）归属，并把同名分组合并到目标账号已有那条
+
+    为什么必须做（issue #15）：`spaces` 表带 `user_id`，只改 `sessions.user_id`
+    的话，左侧会话仍能按 `sessions.space_id` 关联渲染出来，但「新建任务 → 选择
+    分组」这类按 `spaces.user_id` 过滤的入口看不到迁移过来的分组名。
+
+    同名冲突：源与目标都叫「xxx」且分属两个账号时（常见于同一项目在两个账号下
+    各建过一次分组），不能直接改 user_id —— 会留下两个同名分组。做法是把源分组
+    下的会话 `space_id` 改指目标分组、`space_folders` 路径并入目标、源分组软删
+    （`deleted_at` 哨兵 -1 = 未删除，写入毫秒时间戳表示已删除）。
+
+    `sessions.space_id` 平时不需要改：它指向 `spaces.id`，分组换了主人会话自然
+    跟着走；只有同名合并这一步才需要改。
+
+    返回 (改写归属的 space 行数, 合并进目标分组的会话数)。
+    """
+    if not DB_PATH.exists():
+        print(f"  ⏭️  数据库不存在（{DB_PATH.name}），视为无分组可迁")
+        return 0, 0
+
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='spaces'")
+        if not cur.fetchone():
+            print("  ⏭️  当前库没有 spaces 表（旧版本客户端），跳过分组迁移")
+            return 0, 0
+
+        if not _wal_checkpoint(cur, "分组迁移前 "):
+            raise RuntimeError("WAL checkpoint 被其他进程占用，无法确认数据库处于一致状态，已中止")
+
+        has_folders = bool(cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='space_folders'"
+        ).fetchone())
+        has_activity = _table_has_column(cur, "spaces", "last_activity_at")
+        now_ms = int(time.time() * 1000)
+
+        # 1) 同名冲突：源账号与目标账号存在同名（未软删）分组
+        pairs = cur.execute(
+            "SELECT s.id, s.name, t.id FROM spaces s JOIN spaces t"
+            " ON s.name = t.name AND s.user_id = ? AND t.user_id = ?"
+            " WHERE s.deleted_at = -1 AND t.deleted_at = -1",
+            (source_uid, target_uid),
+        ).fetchall()
+
+        merged_sessions = 0
+        for src_space, name, dst_space in pairs:
+            n = cur.execute(
+                "UPDATE sessions SET space_id = ? WHERE space_id = ?",
+                (dst_space, src_space),
+            ).rowcount
+            merged_sessions += n
+
+            if has_folders:
+                # 目标分组已有同 path 就直接删源行，否则改挂到目标分组；
+                # 不能无条件 UPDATE —— space_folders 未必有唯一约束，会插出重复行
+                for path, sort_order, ftype, display_name in cur.execute(
+                    "SELECT path, sort_order, type, display_name FROM space_folders"
+                    " WHERE space_id = ?", (src_space,)
+                ).fetchall():
+                    dup = cur.execute(
+                        "SELECT 1 FROM space_folders WHERE space_id = ? AND path = ?",
+                        (dst_space, path),
+                    ).fetchone()
+                    if dup:
+                        cur.execute(
+                            "DELETE FROM space_folders WHERE space_id = ? AND path = ?",
+                            (src_space, path),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE space_folders SET space_id = ? WHERE space_id = ? AND path = ?",
+                            (dst_space, src_space, path),
+                        )
+
+            if has_activity:
+                cur.execute(
+                    "UPDATE spaces SET last_activity_at = ("
+                    "  SELECT MAX(v) FROM ("
+                    "    SELECT last_activity_at AS v FROM spaces WHERE id = ?"
+                    "    UNION SELECT last_activity_at FROM spaces WHERE id = ?))"
+                    " WHERE id = ?",
+                    (src_space, dst_space, dst_space),
+                )
+
+            cur.execute(
+                "UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now_ms, now_ms, src_space),
+            )
+            print(f"  🔀 同名分组「{name}」: 源 {src_space[:8]}… → 目标 {dst_space[:8]}…"
+                  f"（并入 {n} 条会话，源分组软删）")
+
+        # 2) 其余分组整体改归属
+        moved = cur.execute(
+            "UPDATE spaces SET user_id = ?, updated_at = ? WHERE user_id = ?",
+            (target_uid, now_ms, source_uid),
+        ).rowcount
+        conn.commit()
+
+        if not _wal_checkpoint(cur, "分组迁移后 "):
+            print("  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认分组迁移是否已落盘")
+
+        # 3) 用另开的只读连接复核（同一连接必然看到自己的写入，不能作证据）
+        ro = None
+        try:
+            ro = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
+            left = ro.execute(
+                "SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,)
+            ).fetchone()[0]
+            dangling = ro.execute(
+                "SELECT COUNT(*) FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id"
+                " WHERE s.space_id IS NOT NULL AND sp.id IS NULL"
+            ).fetchone()[0]
+        except Exception:
+            left, dangling = -1, -1
+        finally:
+            if ro is not None:
+                ro.close()
+
+        if left > 0:
+            print(f"  ⚠️  警告：源账号仍有 {left} 个分组未迁移！")
+        elif left == 0:
+            print("  ✅ 验证通过：源账号分组已全部迁移")
+        if dangling > 0:
+            print(f"  ⚠️  警告：{dangling} 条会话的 space_id 指向不存在的分组（迁移前就存在）")
+
+        return moved, merged_sessions
+    finally:
+        conn.close()
+
+
 RAW_JSON_RE = re.compile(r"<!--\s*RAW_JSON_START(.*?)RAW_JSON_END\s*-->", re.DOTALL)
 
 
@@ -1671,15 +1852,18 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     print("📊 Phase 1: 诊断数据分布...")
     session_counts = get_session_counts()
     memory_sizes = get_memory_sizes()
+    space_counts = get_space_counts()
     src_sessions = session_counts.get(source_uid, 0)
     src_memory = memory_sizes.get(source_uid, 0)
-    print(f"  源账号: {src_sessions} sessions, {src_memory / 1024:.1f}KB memory")
-    print(f"  目标账号: {session_counts.get(target_uid, 0)} sessions, {memory_sizes.get(target_uid, 0) / 1024:.1f}KB memory")
+    src_spaces = space_counts.get(source_uid, 0)
+    print(f"  源账号: {src_sessions} sessions, {src_spaces} 分组, {src_memory / 1024:.1f}KB memory")
+    print(f"  目标账号: {session_counts.get(target_uid, 0)} sessions, "
+          f"{space_counts.get(target_uid, 0)} 分组, {memory_sizes.get(target_uid, 0) / 1024:.1f}KB memory")
 
     # 注意要把 Connector 也算进去：只有 connector 的账号以前会被判"无任何数据"而静默跳过
     src_has_connectors = (CONNECTORS_DIR / source_uid).is_dir()
-    if src_sessions == 0 and src_memory == 0 and not src_has_connectors:
-        print("\n⚠️  源账号无任何数据（session / memory / connector 都没有），无需迁移")
+    if src_sessions == 0 and src_memory == 0 and src_spaces == 0 and not src_has_connectors:
+        print("\n⚠️  源账号无任何数据（session / 分组 / memory / connector 都没有），无需迁移")
         # 只说这一句会误导：两个版本都装时自动探测会选国际版，用户在国内版里
         # 明明有数据，却看到"无任何数据"、退出码还是 0，很容易当成"真没东西可迁"。
         # 把本次用的目录和"怎么换版本"一起打出来。
@@ -1730,6 +1914,9 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         print("\n  [Session 迁移]")
         migrated_sessions = migrate_sessions(source_uid, target_uid)
 
+        print("\n  [分组（spaces）迁移]")
+        migrated_spaces, merged_space_sessions = migrate_spaces(source_uid, target_uid)
+
         print("\n  [Memory 迁移]")
         migrate_memory(source_uid, target_uid)
 
@@ -1739,7 +1926,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         # 迁移是分步提交的（Session 先 commit），异常必须给出可操作的回滚指引，
         # 而不是让用户对着 traceback 猜发生了什么
         print(f"\n❌ 迁移中断：{e}")
-        print(f"   Session 迁移可能已经生效。回滚命令：")
+        print(f"   Session / 分组迁移可能已经生效。回滚命令：")
         print(f"   python3 migrate.py --rollback {backup_tag} --yes")
         raise
 
@@ -1759,7 +1946,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         for _f in ("mcp.json", "connector-states.json")
     )
 
-    if migrated_sessions == 0 and not memory_done and not connectors_done:
+    if migrated_sessions == 0 and migrated_spaces == 0 and not memory_done and not connectors_done:
         # 备份目录已经建了但什么都没迁：留着会在备份列表里出现一个空备份
         empty_bp = BACKUP_DIR / backup_tag
         if empty_bp.exists():
@@ -1791,6 +1978,8 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     new_session_counts = get_session_counts()
     new_target_sessions = new_session_counts.get(target_uid, 0)
     print(f"  当前账号 session 数: {session_counts.get(target_uid, 0)} → {new_target_sessions}")
+    new_space_counts = get_space_counts()
+    print(f"  当前账号分组数: {space_counts.get(target_uid, 0)} → {new_space_counts.get(target_uid, 0)}")
 
     # Phase 4.5: 面板一致性检查 —— 数据迁对了但面板看不到，是最常见的"看起来没成功"
     client_uid = get_client_login_uid()
@@ -1830,6 +2019,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     # 按实际结果打印：以前无论有没有跳过都写 "memory + connectors"，容易被误读成都成功了
     print(
         f"  🔄 已迁移: {migrated_sessions} sessions"
+        f" + {migrated_spaces} 分组（同名合并 {merged_space_sessions} 条会话）"
         f" + memory{'（已迁移）' if memory_done else '（跳过：无内容或内容与目标一致）'}"
         f" + connectors{'（已迁移）' if connectors_done else '（跳过：无内容或已被跳过）'}"
         f"{' + 云端通道映射已重置' if reset_mapping else ''}"
@@ -2142,14 +2332,20 @@ def interactive_migrate(skip_edition_prompt=False, skip_confirm=False,
     print("  " + "-" * 72)
     for i, uid in enumerate(all_uids, 1):
         sc, ms_str, conn_str = format_uid(uid)
-        mark = "  ← 客户端登录态（面板按它过滤）" if uid == client_uid else ""
+        if uid == client_uid:
+            _nick = get_client_login_nickname()
+            mark = ("  ← 客户端登录态（面板按它过滤）"
+                    f"{('  「' + _nick + '」') if _nick else ''}")
+        else:
+            mark = ""
         print(f"  {i:<4} {uid:<40} {sc:>8} {ms_str:>10} {conn_str:>12}{mark}")
 
     if client_uid:
         nick = get_client_login_nickname()
         print(f"\n  ℹ️  客户端登录态 = {client_uid}{('  「' + nick + '」') if nick else ''}")
         print("     左侧会话列表按它过滤，**目标账号通常就选带这个标记的那个**；")
-        print("     选成别的 uid，迁完重启后面板依旧看不到数据。\n")
+        print("     选成别的 uid，迁完重启后面板依旧看不到数据。")
+        print("     其余账号本地没有昵称缓存（account-snapshot.json 只记录 primary 账号），只能显示 uid。\n")
     else:
         print("\n  ⚠️  读不到客户端登录态（account-snapshot.json 不存在），请按实际登录状态选择。\n")
 
