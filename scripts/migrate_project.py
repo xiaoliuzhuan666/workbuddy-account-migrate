@@ -62,15 +62,16 @@ import io
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -78,10 +79,21 @@ from typing import Optional
 
 # 沙箱 shim 剥离（v1.6.2 教训）：WorkBuddy 会话内运行时，注入的 PYTHONPATH 指向
 # sitecustomize.py 会劫持 Path.mkdir 等文件操作，备份阶段就崩。剥离后 re-exec 自身。
-if os.environ.get("PYTHONPATH") and not os.environ.get("_WB_PROJECT_MIGRATE_REEXEC"):
-    os.environ["_WB_PROJECT_MIGRATE_REEXEC"] = "1"
-    os.environ.pop("PYTHONPATH")
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+# 只在作为脚本直接运行（__name__ == "__main__"）时执行：在模块顶层 import 即 execv 会
+# 把 import 本模块的测试/调用方进程直接重开（Windows 下原进程退 0、子进程重跑撞 fixture）。
+# 与 migrate.py / migrate_session.py 同一约定；用 sys.orig_argv 保留完整启动参数。
+def _strip_sandbox_shim():
+    if os.environ.pop("PYTHONPATH", None) is not None:
+        args = [sys.executable] + sys.argv
+        # Windows 的 os.execv 对含空格参数不加引号且父进程立即退 0 吞退出码；
+        # 改用 subprocess.call（list2cmdline 正确加引号）并透传子进程真实退出码。
+        if os.name == "nt":
+            sys.exit(subprocess.call(args))
+        os.execv(sys.executable, args)
+
+
+if __name__ == "__main__":
+    _strip_sandbox_shim()
 
 # Windows 终端 GBK/CP936 编码下 emoji 崩溃（v1.1 教训）；先判编码再包装，避免二次包装
 if platform.system() == "Windows":
@@ -253,9 +265,15 @@ class EditionPaths:
         return self.db.exists()
 
 
+def _guard_test_home_mp(root) -> None:
+    from spaces_common import guard_test_home
+    guard_test_home(root)
+
+
 def resolve_edition(name: str, home: Optional[Path] = None) -> EditionPaths:
     home = home or resolve_home()
     root = home / EDITION_DIR[name]
+    _guard_test_home_mp(root)
     return EditionPaths(
         name=name,
         root=root,
@@ -277,6 +295,7 @@ def _edition_from_args(args) -> EditionPaths:
     name = "intl" if getattr(args, "intl", False) else "domestic"
     if getattr(args, "dir", None):
         root = Path(args.dir).expanduser().resolve()
+        _guard_test_home_mp(root)
         return EditionPaths(
             name=name, root=root, db=root / "workbuddy.db",
             projects_dir=root / "projects", todos_dir=root / "todos",
@@ -421,26 +440,6 @@ def path_size(p: Path) -> int:
         return 0
 
 
-def _ensure_writable(p: Path):
-    """给文件或目录树补上写权限；失败不影响主流程
-
-    `copy2` / `copytree` 会把源的只读属性一起带到产物上。只读文件在 Windows 上
-    删不掉：导入产物清不掉、回滚覆盖不了、临时 fixture 也删不掉。
-    """
-    try:
-        if p.is_dir():
-            for inner in p.rglob("*"):
-                try:
-                    os.chmod(str(inner), inner.stat().st_mode | stat.S_IWRITE)
-                except OSError:
-                    pass
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-        elif p.exists():
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-    except OSError:
-        pass
-
-
 def copy_path(src: Path, dst: Path) -> bool:
     """复制文件或目录；返回是否成功（只读位一并处理）
 
@@ -473,7 +472,12 @@ def remove_path(p: Path) -> bool:
     知道并汇总，而不是抛成裸 traceback 停在半途。
     """
     def _do():
-        if p.is_dir():
+        if _is_link_or_reparse(p):
+            if p.is_symlink():
+                p.unlink()
+            else:
+                p.rmdir()
+        elif p.is_dir():
             shutil.rmtree(str(p))
         elif p.exists():
             p.unlink()
@@ -801,8 +805,14 @@ class ProjectPackageWriter:
         return p
 
     def write(self, manifest: dict, session_rows: list, usage_rows: list,
-              file_sources: list, workspace_sources: list):
-        """file_sources: [(绝对路径, arcname)]；workspace_sources: [(绝对路径, arcname)]"""
+              file_sources: list, workspace_sources: list,
+              spaces_payload: Optional[dict] = None):
+        """file_sources: [(绝对路径, arcname)]；workspace_sources: [(绝对路径, arcname)]
+
+        spaces_payload: 会话引用的 spaces / space_folders 快照。作为附加成员
+        spaces.json 写入 —— 老版本按名字取成员，多一个成员会自然忽略，
+        所以不需要 bump format_version。
+        """
         ok = False
         created_new = not self.out_path.exists()
         # do_export 入口已提前拦过一次；这里是 write() 的最后一道保险
@@ -814,11 +824,14 @@ class ProjectPackageWriter:
                     tar.add(str(src), arcname=arc)
                 for src, arc in workspace_sources:
                     tar.add(str(src), arcname=arc)
-                for name, data in (
+                members_json = [
                     ("sessions.json", session_rows),
                     ("usage.json", usage_rows),
                     ("manifest.json", manifest),
-                ):
+                ]
+                if spaces_payload is not None:
+                    members_json.append(("spaces.json", spaces_payload))
+                for name, data in members_json:
                     p = self._temp_json(data)
                     tar.add(p, arcname=name)
             ok = True
@@ -913,7 +926,7 @@ def read_package_members(pkg: Path):
         if manifest.get("format") != PKG_FORMAT:
             raise RuntimeError(f"包格式不符：{manifest.get('format')}")
         _ver = manifest.get("format_version")
-        if _ver is not None and not isinstance(_ver, int):
+        if _ver is not None and type(_ver) is not int:  # type() 排除 bool 子类（K22）
             # 字符串 "3" / 3.0 之类不能悄悄按 v2 语义解包
             raise RuntimeError(f"包内 format_version 无法识别（{_ver!r}），已中止导入")
         if _ver is None or _ver < PKG_FORMAT_VERSION:
@@ -1000,7 +1013,7 @@ def list_projects(ep: EditionPaths):
     try:
         rows = conn.execute(
             "SELECT cwd, COUNT(*) AS n, MAX(last_activity_at) AS last "
-            "FROM sessions WHERE deleted_at IS NULL AND cwd IS NOT NULL AND cwd != '' "
+            "FROM sessions WHERE (deleted_at IS NULL OR deleted_at = -1) AND cwd IS NOT NULL AND cwd != '' "
             "GROUP BY cwd ORDER BY last DESC"
         ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
@@ -1047,6 +1060,214 @@ def collect_workspace_files(project_cwd: Path) -> list:
             if f.is_file():
                 out.append((f, f"workspace/.workbuddy/{sub}/{f.relative_to(base).as_posix()}"))
     return out
+
+
+# ---------------------------------------------------------------- 分组（spaces）处理
+#
+# 客户端侧栏按分组渲染会话列表（sessions.space_id → spaces.id）。项目导出包跨机器/版本
+# 传输，源机 space_id 在目标机 spaces 表通常不存在 → 导入后对话能搜到、能继续，但分组/最近不显示。
+# 导出时把会话本人引用的分组写入附加成员 spaces.json（老版本忽略，不 bump format_version）；
+# 导入时重映射到目标账号名下存活分组（匹配已有 → 复制源分组 → 置空兜底）。
+# 导入的回滚是整库快照还原，spaces 改动随整库复原。
+
+_SPACE_ALIVE_SQL = "(deleted_at IS NULL OR deleted_at = -1)"
+_SESSION_ALIVE_SQL = "(deleted_at IS NULL OR deleted_at = -1)"
+
+
+def _session_alive(row: dict) -> bool:
+    """sessions 未删除口径：NULL 或 -1 哨兵都是未删除，毫秒时间戳才是软删"""
+    v = row.get("deleted_at")
+    return v is None or _to_int(v, -1) == -1
+
+
+import sys as _sys_sc
+from pathlib import Path as _Path_sc
+_sc_dir = str(_Path_sc(__file__).resolve().parent)
+if _sc_dir not in _sys_sc.path:
+    _sys_sc.path.insert(0, _sc_dir)
+
+from spaces_common import (
+    ensure_writable as _ensure_writable,
+    is_link_or_reparse as _is_link_or_reparse,
+    norm_fs_path as _norm_fs_path,
+    norm_fs_path as _path_key,
+    norm_fs_raw as _norm_fs_raw,
+    is_clean_fs_path as _is_clean_fs_path,
+    has_space_table as _has_space_table,
+    space_table_cols as _space_cols,
+    space_alive as _space_alive,
+    best_space as _best_space,
+    resolve_local_device_id as _resolve_local_device_id,
+    SpaceIndex,
+)
+from spaces_common import is_win_style_path as _is_win_style_path  # 单一事实源（K21）
+
+
+
+
+def _collect_package_spaces(conn, rows: list) -> dict:
+    """导出用：收集会话引用到的分组（只收属于会话本人 user_id 的分组，同一读事务内调用）"""
+    payload = {"spaces": [], "space_folders": []}
+    if not _has_space_table(conn, "spaces"):
+        return payload
+    owners_by_sp = {}
+    for r in rows:
+        if r.get("space_id"):
+            owners_by_sp.setdefault(str(r["space_id"]), set()).add(r.get("user_id"))
+    if not owners_by_sp:
+        return payload
+    scols = _space_cols(conn, "spaces")
+    fcols = _space_cols(conn, "space_folders") if _has_space_table(conn, "space_folders") else []
+    for sid in sorted(owners_by_sp):
+        r = conn.execute("SELECT * FROM spaces WHERE id = ?", (sid,)).fetchone()
+        if not r:
+            continue
+        d = dict(zip(scols, r))
+        # 跨账号错挂引用不把别的账号分组名与目录打包带走
+        if d.get("user_id") not in owners_by_sp[sid]:
+            continue
+        payload["spaces"].append(d)
+        if fcols:
+            for fr in conn.execute("SELECT * FROM space_folders WHERE space_id = ?", (sid,)):
+                payload["space_folders"].append(dict(zip(fcols, fr)))
+    return payload
+
+
+
+
+def _find_target_space(cur, target_uid, paths, name=None, index=None):
+    """兼容入口：paths 支持按优先级排列的列表（或单字符串 cwd）"""
+    idx = index or SpaceIndex(cur, target_uid)
+    plist = paths if isinstance(paths, (list, tuple)) else [paths]
+    return idx.find_by_paths(plist, name)
+
+
+def _copy_space_to_target(cur, src_space: dict, src_folders: list, target_uid: str,
+                          new_cwd: str, src_cwd: str, activity, index=None):
+    """把源分组复制进目标库（调用方事务内写，不 commit），返回 new_id
+
+    deleted_at 强制 -1（复制出来的一定可用）；字段只取源非 None 值再按目标列交集
+    过滤（不让缺列变成显式 NULL 覆盖目标 DEFAULT）；primary/create_folder_path 与
+    src_cwd 子树下的目录都改写为 new_cwd 且保留子目录大小写，脏路径（含 .. / 相对路径）丢弃。
+    """
+    cols = _space_cols(cur, "spaces")
+    fields = {c: src_space[c] for c in cols if c in src_space and src_space[c] is not None}
+    now_ms = int(time.time() * 1000)
+    fields["user_id"] = target_uid
+    fields["deleted_at"] = -1
+    if not fields.get("name"):
+        fields["name"] = "(未命名分组)"
+    if "device_id" in cols:
+        fields["device_id"] = _resolve_local_device_id(cur, target_uid)
+    if "created_at" in cols and fields.get("created_at") is None:
+        fields["created_at"] = now_ms
+    if "updated_at" in cols and fields.get("updated_at") is None:
+        fields["updated_at"] = now_ms
+    if "primary_folder_path" in cols:
+        fields["primary_folder_path"] = new_cwd
+    if "create_folder_path" in cols:
+        fields["create_folder_path"] = new_cwd
+    new_id = str(src_space.get("id") or uuid.uuid4())
+    if cur.execute("SELECT 1 FROM spaces WHERE id = ?", (new_id,)).fetchone():
+        new_id = str(uuid.uuid4())
+    fields["id"] = new_id
+    if activity and "last_activity_at" in cols:
+        fields["last_activity_at"] = max(_to_int(fields.get("last_activity_at")), _to_int(activity))
+    row = {k: v for k, v in fields.items() if k in cols}
+    if not row or "id" not in row:
+        raise RuntimeError("目标 spaces 表结构与预期不兼容（缺少 id 列）")
+    cur.execute(f"INSERT INTO spaces ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                list(row.values()))
+
+    folders = []
+    if _has_space_table(cur, "space_folders"):
+        fcols = _space_cols(cur, "space_folders")
+        nsrc_raw = _norm_fs_raw(src_cwd).rstrip("/")
+        # 源机路径是否忽略大小写按【源路径形态】判断（盘符/UNC 是 Windows 源），不能按目标机 OS（K16）
+        is_win_fs = _is_win_style_path(src_cwd) or any(
+            isinstance(f, dict) and _is_win_style_path(f.get("path")) for f in (src_folders or []))
+        nsrc_cmp = nsrc_raw.lower() if is_win_fs else nsrc_raw
+        seen_paths = set()
+        for f in src_folders:
+            if not isinstance(f, dict):
+                continue
+            raw_f = {c: f[c] for c in fcols if c in f and f[c] is not None}
+            raw_f["space_id"] = new_id
+            fp = raw_f.get("path")
+            if not fp or "space_id" not in fcols or not _is_clean_fs_path(fp):
+                continue
+            nfp_raw = _norm_fs_raw(fp)
+            nfp_cmp = nfp_raw.lower() if is_win_fs else nfp_raw
+            if nsrc_cmp and (nfp_cmp == nsrc_cmp or nfp_cmp.startswith(nsrc_cmp + "/")):
+                rel = nfp_raw[len(nsrc_raw):].lstrip("/")   # 用未小写串截取，保留子目录大小写
+                fr_path = (new_cwd.rstrip("/\\") + "/" + rel) if rel else new_cwd
+            else:
+                # 不在源项目子树内的附加目录：保留原写法（不跨 OS 强行 normpath 反斜杠路径）
+                fr_path = str(fp)
+            raw_f["path"] = fr_path
+            if fr_path in seen_paths:
+                continue
+            seen_paths.add(fr_path)
+            fr = {k: v for k, v in raw_f.items() if k in fcols}
+            cur.execute(f"INSERT INTO space_folders ({','.join(fr)}) "
+                        f"VALUES ({','.join('?' * len(fr))})", list(fr.values()))
+            folders.append(fr)
+    if index is not None:
+        index.add_copied(row, folders)
+    return new_id
+
+
+def _resolve_import_space(cur, target_uid, row, action, local_row, src_cwd, new_cwd,
+                          pkg_spaces, pkg_folders, index=None):
+    """计算导入会话应写的 space_id，返回 (space_id, 处理方式标签)
+
+    所有写入在调用方事务内（session INSERT 之后调用，保证 SAVEPOINT 是嵌套的）。
+    共享分组在批次内用同一 index 缓存：第一条复制后其余会话直接命中复用，不再重复复制。
+    """
+    if action == "overwrite" and local_row is not None:
+        lsp = local_row.get("space_id")
+        if not lsp:
+            return None, "kept_local_ungrouped"
+        if _has_space_table(cur, "spaces"):
+            ex = cur.execute(
+                f"SELECT 1 FROM spaces WHERE id = ? AND user_id = ? AND {_SPACE_ALIVE_SQL}",
+                (lsp, target_uid)).fetchone()
+            if ex:
+                return lsp, "kept_local"
+        # 本地 space_id 本身已失效（悬空/软删/非本账号）→ 继续按包内信息重映射
+
+    orig = row.get("space_id")
+    if not orig:
+        return None, "ungrouped"
+    if not _has_space_table(cur, "spaces"):
+        return orig, "no_spaces_table"
+    orig = str(orig)
+    r = cur.execute("SELECT user_id, deleted_at FROM spaces WHERE id = ?", (orig,)).fetchone()
+    if r and r[0] == target_uid and (r[1] is None or _to_int(r[1], -1) == -1):
+        return orig, "kept"
+
+    idx = index or SpaceIndex(cur, target_uid)
+    src_space = pkg_spaces.get(orig)
+    # 导出侧已过滤非本人组；包可能被手改，跳过软删记录里的脏字段但仍可用其名称复活为存活组
+    src_folders = [f for f in pkg_folders.get(orig, []) if isinstance(f, dict)]
+    paths = [new_cwd, src_cwd]
+    if src_space:
+        paths += [src_space.get("primary_folder_path"), src_space.get("create_folder_path")]
+    paths += [f.get("path") for f in src_folders if _is_clean_fs_path(f.get("path"))]
+    match = idx.find_by_paths(paths, (src_space or {}).get("name"))
+    if match:
+        activity = _to_int(row.get("last_activity_at"))
+        if (activity and "last_activity_at" in _space_cols(cur, "spaces")
+                and _to_int(match.get("last_activity_at")) < activity):
+            cur.execute("UPDATE spaces SET last_activity_at = ? WHERE id = ?",
+                        (activity, match["id"]))
+            match["last_activity_at"] = activity
+        return match["id"], "reused"
+    if src_space:
+        new_id = _copy_space_to_target(cur, src_space, src_folders, target_uid,
+                                       new_cwd, src_cwd, row.get("last_activity_at"), index=idx)
+        return new_id, "copied"
+    return None, "cleared"
 
 
 def do_export(args) -> int:
@@ -1113,6 +1334,7 @@ def do_export(args) -> int:
     # 静默生成一份不含 usage 的包。
     usage_rows = []
     usage_ids = set()
+    spaces_payload = None
     conn = connect_ro(ep.db)
     if conn is None:
         print("❌ 数据库无法读取")
@@ -1123,7 +1345,7 @@ def do_export(args) -> int:
         # 会进来，sessions 与 usage 就不是同一份快照
         conn.execute("BEGIN")
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM sessions WHERE cwd = ? AND deleted_at IS NULL "
+            "SELECT * FROM sessions WHERE cwd = ? AND (deleted_at IS NULL OR deleted_at = -1) "
             "ORDER BY last_activity_at ASC", (sel_cwd,))]
         for row in rows:
             u = conn.execute(
@@ -1132,6 +1354,7 @@ def do_export(args) -> int:
             if u:
                 usage_rows.append(dict(u))
                 usage_ids.add(row["id"])
+        spaces_payload = _collect_package_spaces(conn, rows)
         conn.execute("COMMIT")
     finally:
         conn.close()
@@ -1198,6 +1421,7 @@ def do_export(args) -> int:
         "client_login_uid": uid,
         "uid_source": uid_src,
         "session_count": len(rows),
+        "missing_body_ids": list(missing_files),   # 包内无正文 .jsonl 的会话 id
         "include_workspace": bool(workspace_sources) and not args.no_workspace_memory,
         "sessions": per_session,
     }
@@ -1230,7 +1454,11 @@ def do_export(args) -> int:
         print("\n（非交互模式，默认继续导出）")
 
     writer = ProjectPackageWriter(out_path)
-    writer.write(manifest, rows, usage_rows, file_sources, workspace_sources)
+    writer.write(manifest, rows, usage_rows, file_sources, workspace_sources,
+                 spaces_payload=spaces_payload)
+    if spaces_payload and spaces_payload.get("spaces"):
+        print(f"   分组归属：已随包记录 {len(spaces_payload['spaces'])} 个分组"
+              "（导入时自动重映射到目标账号名下）")
     print(f"\n✅ 导出完成：{out_path}（{fmt_size(out_path.stat().st_size)}）")
     print("   接下来：把这个文件传到目标电脑（AirDrop / U 盘 / scp / 网盘均可），")
     print("   在目标机上运行： python3 scripts/migrate_project.py import "
@@ -1508,6 +1736,31 @@ def do_import(args) -> int:
 def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
     sessions_data = read_json_member(tar, members, "sessions.json", [])
     usage_data = read_json_member(tar, members, "usage.json", [])
+    # 老包没有 spaces.json（附加成员，后加的）→ 返回 None，后面按路径匹配/置空兜底
+    try:
+        spaces_payload = read_json_member(tar, members, "spaces.json", None)
+    except RuntimeError as e:
+        # spaces.json 只是附加分组元数据：它损坏不该让会话正文完好的整包导入失败
+        print(f"  ⚠️  包内 spaces.json 无法解析（{e}），忽略分组记录，"
+              "改按本机路径匹配或置空继续导入会话")
+        spaces_payload = None
+    pkg_spaces, pkg_folders = {}, {}
+    try:
+        if isinstance(spaces_payload, dict):
+            _sp_items = spaces_payload.get("spaces")
+            _sf_items = spaces_payload.get("space_folders")
+            if (_sp_items is not None and not isinstance(_sp_items, list)) or (
+                    _sf_items is not None and not isinstance(_sf_items, list)):
+                raise TypeError("spaces / space_folders 字段不是数组")
+            for s in (_sp_items or []):
+                if isinstance(s, dict) and s.get("id"):
+                    pkg_spaces[str(s["id"])] = s
+            for f in (_sf_items or []):
+                if isinstance(f, dict) and f.get("space_id"):
+                    pkg_folders.setdefault(str(f["space_id"]), []).append(f)
+    except (TypeError, ValueError, AttributeError) as e:
+        print(f"  ⚠️  包内 spaces.json 结构异常（{e}），已忽略分组记录，继续导入会话")
+        pkg_spaces, pkg_folders = {}, {}
     # 损坏/手工构造的包：顶层不是数组、数组里有 null/字符串时，
     # 后面的 .get(...) / int(...) 会在逐会话 try 之外抛 AttributeError/TypeError
     if not isinstance(sessions_data, list):
@@ -1516,6 +1769,10 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
         usage_data = []
     sessions_data = [r for r in sessions_data if isinstance(r, dict)]
     usage_data = [u for u in usage_data if isinstance(u, dict)]
+    usage_by_sid = {}
+    for _u in usage_data:
+        if _u.get("session_id") is not None:
+            usage_by_sid.setdefault(str(_u["session_id"]), _u)
     if not sessions_data:
         print("❌ 包内没有会话数据")
         return 1
@@ -1608,7 +1865,7 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
         for r in local_rows.values():
             # 已软删除的行不参与软冲突判定：本地删掉的同名对话不该把包里的
             # 会话整条跳过（导出侧也过滤了 deleted_at，两边口径要对齐）
-            if r.get("deleted_at"):
+            if not _session_alive(r):
                 continue
             # 客户端显示的是 custom_title（用户改过的标题），软冲突必须按它比对：
             # 只比 title 会出现「显示同名却判不出软冲突」→ 重复导入两条同标题对话
@@ -1621,10 +1878,32 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
         conn.close()
 
     on_conflict = args.on_conflict
-    plan = []  # (row, action, note)
+    plan = []  # (row, action, note) —— 仅含实际会写入的会话
+    rejected_body = []  # (row, note)：包内缺主正文而被拒绝覆盖的项，不进写循环与回滚清单
     skip_n = 0
     bad_rows = 0   # 包内结构不合法的行（缺 id / 含非法字符 / 非对象）
     seen_ids = set()   # 包内重复 id：第二条会覆盖 stash 里的「导入前原件」
+    # 本地磁盘上已有的主正文 .jsonl 的 sid 集合（一次遍历，覆盖「库行丢失但磁盘正文还在」场景，N13）
+    local_disk_jsonl_sids = set()
+    if ep.projects_dir.exists():
+        for _d in ep.projects_dir.iterdir():
+            if not _d.is_dir():
+                continue
+            try:
+                for _f in _d.iterdir():
+                    if _f.is_file() and _f.suffix == ".jsonl" and _f.stem:
+                        local_disk_jsonl_sids.add(_f.stem)
+            except OSError:
+                continue
+
+    pkg_jsonl_sids = set()
+    for _arc in members:
+        if _arc.startswith("projects/"):
+            _rel = _arc[len("projects/"):]
+            _base = _rel.split("/", 1)[1] if "/" in _rel else ""
+            if _base.endswith(".jsonl") and "/" not in _base:
+                pkg_jsonl_sids.add(_base[:-len(".jsonl")])
+
     for row in sessions_data:
         if not isinstance(row, dict):
             bad_rows += 1
@@ -1699,10 +1978,34 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
             else:
                 plan.append((row, "insert", ""))
 
+    # 缺正文保护在确定 action 后统一过滤（复核问题 5）：
+    # 只拦截真正会写库/动文件的 overwrite 与 insert；action == "skip" 不写库、不 stash、
+    # 不动本地任何文件，绝不因缺正文保护被误伤为失败项（否则 --on-conflict skip 会退 1）。
+    kept_plan = []
+    for _r, _act, _note in plan:
+        _sid = _r.get("id")
+        if _act == "overwrite" and _sid not in pkg_jsonl_sids:
+            rejected_body.append((_r, "包内缺少正文 .jsonl，拒绝破坏性覆盖本地已有会话"))
+        elif _act == "insert" and _sid not in pkg_jsonl_sids and _sid in local_disk_jsonl_sids:
+            # insert（含软冲突 insert）在本地库行丢失但磁盘仍有正文时会 stash 并清理旧 slug
+            rejected_body.append(
+                (_r, "包内缺少正文 .jsonl 而本地磁盘仍存有该会话正文，拒绝移走本地正文文件"))
+        else:
+            kept_plan.append((_r, _act, _note))
+    plan[:] = kept_plan
+
+    if rejected_body:
+        print(f"\n⛔ 因包内缺少正文 .jsonl 拒绝破坏性覆盖 {len(rejected_body)} 个会话"
+              "（本地库行与正文文件保持不动）：")
+        for _rrow, _rnote in rejected_body[:10]:
+            print(f"  ⛔ {clip(_rrow.get('title') or _rrow.get('id') or '(无标题)', 38)}  {_rnote}")
+        if len(rejected_body) > 10:
+            print(f"  …等 {len(rejected_body)} 个")
+
     if not plan and args.dry_run:
-        # 畸形包是错误，不是「没东西可导」
-        if bad_rows:
-            print(f"\n❌ 包内 {bad_rows} 条会话数据无效，预览中止")
+        # 畸形包或被拒覆盖是错误，不是「没东西可导」
+        if bad_rows or rejected_body:
+            print(f"\n❌ 预览含 {bad_rows} 条无效数据、{len(rejected_body)} 条被拒覆盖，未改动数据")
             return 1
         print("\n没有需要导入的会话（全部跳过）。")
         return 0
@@ -1714,6 +2017,10 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
 
     print(f"\n导入计划：{len(plan)} 个会话（覆盖 {sum(1 for _, a, _ in plan if a == 'overwrite')} / "
           f"新增 {sum(1 for _, a, _ in plan if a == 'insert')}），跳过 {skip_n}")
+    _n_space = sum(1 for row, _, _ in plan if row.get("space_id"))
+    if _n_space:
+        print(f"   分组归属：{_n_space} 条会话带分组引用，导入时会重映射到本机账号名下"
+              f"（包内分组记录：{len(pkg_spaces)} 个）")
     for row, action, note in plan[:10]:
         mark = "🔄" if action == "overwrite" else "➕"
         extra = f"  {note}" if note else ""
@@ -1722,8 +2029,8 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
         print(f"  …等 {len(plan)} 个")
 
     if args.dry_run:
-        if bad_rows:
-            print(f"\n❌ 包内 {bad_rows} 条会话数据无效，预览中止")
+        if bad_rows or rejected_body:
+            print(f"\n❌ 预览含 {bad_rows} 条无效数据、{len(rejected_body)} 条被拒覆盖，未写入任何数据")
             return 1
         print("\n✅ dry-run 结束，未写入任何数据")
         return 0
@@ -1737,6 +2044,10 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
 
     if not plan:
         # 放在守卫之后：客户端开着时「全部跳过」应报 2（被守卫拦），而不是 3（未做改动）
+        if rejected_body:
+            print(f"\n❌ 没有可执行的导入项：{len(rejected_body)} 个覆盖因包内缺正文被拒绝；"
+                  "未创建备份、未做任何改动（退出码 1）")
+            return 1
         if bad_rows:
             print(f"\n❌ 包内 {bad_rows} 条会话数据无效，导入中止")
             return 1
@@ -1821,7 +2132,8 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
         shutil.rmtree(str(backup_dir), ignore_errors=True)
         return 1
 
-    ok_n, fail_n = 0, bad_rows   # 计划阶段就判为无效的行也算失败
+    # 计划阶段判为无效的行与被拒覆盖的行都算失败（被拒项不进 plan / meta.applied）
+    ok_n, fail_n = 0, bad_rows + len(rejected_body)
     conn = connect_rw(ep.db)
     try:
         cur = conn.cursor()
@@ -1835,6 +2147,14 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
             # applied: [] 的空备份，误导用户以为那次动过数据
             shutil.rmtree(str(backup_dir), ignore_errors=True)
             return 1
+
+        _sp_index = None
+
+        def _get_sp_index():
+            nonlocal _sp_index
+            if _sp_index is None:
+                _sp_index = SpaceIndex(cur, target_uid)
+            return _sp_index
 
         # 成员已在计划阶段按 sid 分组并按 offset_data 排序（见 group_package_members），
         # 这里直接取本会话的子列表：不再扫全量成员，tar 读取顺序单调递增。
@@ -1909,8 +2229,36 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
                     [new_row[c] for c in cols],
                 )
 
+                # 1.5 分组重映射：space_id 来自源机器，目标库可能没有同 id 分组
+                # （跨机器）或归属别的账号 → 侧栏分组/最近里都不显示。放在 session
+                # INSERT 之后：此时隐式事务已打开，SAVEPOINT 才是嵌套的。
+                # 失败降级置空（落未分组），不让悬空引用把整条对话藏起来。
+                if "space_id" in s_cols:
+                    cur.execute("SAVEPOINT space_remap")
+                    try:
+                        final_sp, sp_action = _resolve_import_space(
+                            cur, target_uid, row, action, local_rows.get(sid),
+                            src_cwd, new_cwd, pkg_spaces, pkg_folders,
+                            index=_get_sp_index())
+                        cur.execute("UPDATE sessions SET space_id = ? WHERE id = ?",
+                                    (final_sp, sid))
+                        cur.execute("RELEASE space_remap")
+                        item["space_action"] = sp_action
+                    except Exception as e:
+                        try:
+                            cur.execute("ROLLBACK TO space_remap")
+                            cur.execute("RELEASE space_remap")
+                        except sqlite3.Error:
+                            pass
+                        # 回滚可能撤销了刚复制并已 add_copied 进缓存的分组行 → 立即作废缓存
+                        _sp_index = None
+                        cur.execute("UPDATE sessions SET space_id = NULL WHERE id = ?",
+                                    (sid,))
+                        item["space_action"] = "cleared_on_error"
+                        print(f"  ⚠️  分组重映射失败（{e}）：space_id 置空，对话落在未分组")
+
                 # 2. usage 行
-                urow = next((u for u in usage_data if u.get("session_id") == sid), None)
+                urow = usage_by_sid.get(str(sid))
                 if urow and u_cols:
                     urow = _revive_blobs(dict(urow))
                     ucols = [c for c in urow.keys() if c in u_cols]
@@ -2001,6 +2349,8 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
                 print(f"  ✅ {clip(row.get('title') or sid[:8], 36)}")
             except sqlite3.Error as e:
                 conn.rollback()
+                # 会话回滚会把本批 add_copied 进索引但未落库的 spaces 行一并撤销 → 作废缓存
+                _sp_index = None
                 bad = _cleanup_failed_session(ep, item, backup_dir)
                 item["status"] = "failed"
                 save_meta_safe()
@@ -2014,6 +2364,7 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
                           "可用 --rollback 恢复到导入前状态")
             except (OSError, ValueError, KeyError, tarfile.TarError, RuntimeError) as e:
                 conn.rollback()
+                _sp_index = None   # 同：作废可能含未落库分组行的缓存索引
                 # stash 失败（RuntimeError）只应跳过这一条：其余会话仍可继续。
                 # 不捕获的话整批导入会中止，且 item 停在 in_progress。
                 bad = _cleanup_failed_session(ep, item, backup_dir)
@@ -2084,6 +2435,7 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
 
     # 验证：只统计本次确实写入成功的会话（以前把失败 / 跳过的也算进「验证命中」）
     hit = 0
+    space_bad = 0   # 已导入会话里 space_id 指向不存在/软删/非本账号分组的条数
     conn = connect_ro(ep.db)
     verified = conn is not None
     if conn is None:
@@ -2098,6 +2450,19 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
                     (item["id"], target_uid),
                 ).fetchone()[0]
                 hit += 1 if n else 0
+            # 附加核验：已导入会话的 space_id 不能是悬空/软删/他人分组（防部分回滚缓存脏引用）。
+            # 用 Python 集合交集统计而不拼 `IN (?, ?, ...)`：避免老版 SQLite 999（新版 32766）
+            # 的变量上限在大包导入时已提交成功却抛 OperationalError。
+            if _has_space_table(conn, "spaces") and "space_id" in table_columns(conn, "sessions"):
+                done_set = {it["id"] for it in meta.get("applied", []) if it.get("status") == "done"}
+                if done_set:
+                    bad_ids = {r[0] for r in conn.execute(
+                        "SELECT s.id FROM sessions s LEFT JOIN spaces sp ON sp.id = s.space_id"
+                        " WHERE s.space_id IS NOT NULL"
+                        " AND (sp.id IS NULL OR sp.user_id IS NULL OR sp.user_id != s.user_id"
+                        "      OR (sp.deleted_at IS NOT NULL AND sp.deleted_at != -1))"
+                    ).fetchall()}
+                    space_bad = len(done_set & bad_ids)
         finally:
             conn.close()
 
@@ -2107,6 +2472,10 @@ def _import_inner(args, ep: EditionPaths, tar, manifest, members, pkg) -> int:
     if ok_n:
         print(f"  回滚： python3 scripts/migrate_project.py --rollback {tag}")
         print("  请重启 WorkBuddy 客户端让左侧列表刷新。")
+    if space_bad > 0:
+        print(f"  ⚠️  事后分组核验发现 {space_bad} 条已导入会话的 space_id 指向无效分组；"
+              f"请用 --rollback {tag} 回滚本次导入")
+        return 1
     if verified and hit != ok_n:
         # 没验证成（verified=False）时 hit 恒为 0，不能把一次成功的导入
         # 报成「验证不一致」并让用户去 --rollback

@@ -56,6 +56,11 @@ if [ -z "$DATA_DIR" ]; then
   fi
 fi
 SKEL="$DATA_DIR/storage/skeleton"
+# Git Bash / Cygwin 下若传入 C:\... 形式路径，规范为 /c/...，避免后续 ls/mv/rm 拼接出错路径
+if command -v cygpath >/dev/null 2>&1; then
+  DATA_DIR="$(cygpath -u "$DATA_DIR" 2>/dev/null || echo "$DATA_DIR")"
+  SKEL="$DATA_DIR/storage/skeleton"
+fi
 SNAPSHOT="$SKEL/account-snapshot.json"
 
 if [ ! -d "$DATA_DIR" ]; then
@@ -86,8 +91,21 @@ if [ "$FORCE" != "1" ]; then
 fi
 
 # ---------- 回滚模式 ----------
+# 按「移出时间戳倒序 + PID 数值倒序」排序：纯字符串排会把 -99 排在 -100 前（PID 未补零）
+_sort_desc_ts_pid() {
+  awk '{
+    line=$0; ts=""; pid=0;
+    if (match(line, /[0-9]{8}-[0-9]{6}-[0-9]+$/)) {
+      tail_s = substr(line, RSTART, RLENGTH);
+      ts = substr(tail_s, 1, 15); pid = substr(tail_s, 17) + 0;
+    }
+    printf "%s\t%012d\t%s\n", ts, pid, line;
+  }' | LC_ALL=C sort -r | cut -f3-
+}
+
 if [ "$RESTORE" = "1" ]; then
-  latest="$(ls -1t "$SKEL"/account-snapshot.json.disabled-* 2>/dev/null | head -1 || true)"
+  # 按文件名里的移出时间戳与 PID 数值排序，不按 mtime（mv 保留原文件 mtime）
+  latest="$(ls -1 "$SKEL"/account-snapshot.json.disabled-* 2>/dev/null | _sort_desc_ts_pid | head -1 || true)"
   if [ -z "$latest" ]; then
     echo "ℹ️  没有找到 .disabled-* 备份，无需回滚。"
     exit 0
@@ -116,8 +134,10 @@ if [ "$RESTORE" = "1" ]; then
   }
   # 清理放到核心恢复之后且全程 || true：set -euo pipefail 下，
   # 旧备份删不掉不能让「当前快照已移走、新快照还没放回」的中间态终止脚本
-  (ls -1t "$SNAPSHOT".pre-restore-* 2>/dev/null | tail -n +4 | \
-    while IFS= read -r old; do rm -f "$old"; done) || true
+  # 同样按「时间戳 + PID 数值」保留最近 3 份，不按原文件 mtime 排序误删新备份
+  # 单份删除失败打印警告（外层 || true 只防 set -e 中断核心恢复，不吞掉可见性）
+  (ls -1 "$SNAPSHOT".pre-restore-* 2>/dev/null | _sort_desc_ts_pid | tail -n +4 | \
+    while IFS= read -r old; do rm -f "$old" || echo "⚠️ 未能清理旧备份：$old" >&2; done) || true
   echo "✅ 已还原: $(basename "$latest") -> account-snapshot.json"
   exit 0
 fi
@@ -129,7 +149,8 @@ else
   ts="$(date +%Y%m%d-%H%M%S)-$$"   # 同秒二次运行不能覆盖上一份登录态备份
   mv "$SNAPSHOT" "$SNAPSHOT.disabled-$ts"
   echo "✅ 已移出: account-snapshot.json -> account-snapshot.json.disabled-$ts"
-  echo "   （回滚：$0 $([ "$EDITION" = "intl" ] && echo --intl) --restore）"
+  # 回滚提示带上本次实际操作的目录（自定义 --dir 不能只印 --intl，否则会去默认目录回滚）
+  echo "   （回滚：\"$0\" --dir \"$DATA_DIR\" --restore）"
 fi
 
 echo

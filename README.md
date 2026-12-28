@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue.svg)](https://github.com/xiaoliuzhuan666/workbuddy-account-migrate)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-green.svg)](https://www.python.org/)
-[![Version 1.7.1](https://img.shields.io/badge/Version-1.7.1-brightgreen.svg)](https://github.com/xiaoliuzhuan666/workbuddy-account-migrate)
+[![Version 1.8.0](https://img.shields.io/badge/Version-1.8.0-brightgreen.svg)](https://github.com/xiaoliuzhuan666/workbuddy-account-migrate)
 
 **[English](#english) | [中文](#chinese)**
 
@@ -226,7 +226,7 @@ python3 scripts/migrate.py --source <USER_ID> --yes --restart
 | `0` | 确实迁移 / 回滚了东西 |
 | `1` | 出错或未完成（含：`migrate_session.py` 的源/目标版本目录里根本没有库 = 版本选错；`migrate_project.py` 部分会话导入失败；用户在确认提示里选择取消） |
 | `2` | 「客户端必须关闭」检测拦截（检测到客户端仍在运行，或检测不可信且未给 `--force` / `--assume-clients-closed`） |
-| `3` | **未做任何改动**：`migrate.py` 无数据可迁（源账号确实没有 session / memory / connector，或源有数据但与目标完全一致、合并后无新增）；`migrate_project.py` 没有需要导入的会话（全部跳过） |
+| `3` | **未做任何改动**：`migrate.py` 无数据可迁（源账号确实没有 session / memory / connector / 分组，或源有数据但与目标完全一致、合并后无新增，含分组一致性修复也无发生）或 `--diagnose` 只发现一个账号；`migrate_project.py` 没有需要导入的会话（全部跳过） |
 
 > ⚠️ 自动化脚本不要把「退出码 0」当成「一定迁了东西」，也不要把「3」当成失败：
 > 它表示本次没有产生任何改动。判读建议：`0` → 成功，`3` → 跳过，其他 → 失败。
@@ -350,13 +350,23 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <SESSI
 | `--yes` | 非交互模式：跳过「确认执行 / 确认回滚」这类询问。冲突处理由 `--on-conflict` 决定；`ask` 配 `--yes` 时降级为 `skip`（无终端又没给 `--yes` 时按取消处理） | 关 |
 | `--force` | 跳过"客户端必须关闭"检测 | 关 |
 | `--assume-clients-closed` | 比 `--force` 温和：只在**进程检测本身失败**（查不出结果）时按「客户端已退出」继续；**真检测到客户端仍在运行时照样拦下** | 关 |
-| `--backups` / `--rollback TAG` | 查看备份 / 回滚（`--rollback` 支持标签前缀） | - |
+| `--backups` / `--rollback TAG` | 查看备份 / 回滚（`--rollback` 支持标签前缀；也支持 `--repair-spaces` 生成的分组修复备份） | - |
+| `--repair-spaces [domestic\|intl\|both]` | 修复历史迁移遗留的失效分组引用（`space_id` 指向不存在/软删/其他账号的分组：对话能搜到、能继续，但分组/最近不显示）。默认 `both`；支持 `--dry-run`（默认 `both` 下无 `workbuddy.db` 的版本视为未登录自动跳过，显式指定单版本无库则报错退非零；任一版本读取失败即使 dry-run 也退非零）；修复前自动整库快照到 `migrate_backups/repair_spaces/<TAG>/`，可用 `--rollback <TAG>` 回滚（回滚前先校验快照完整性并为当前库另存 `prefull_rollback.db` 保护快照） | `both`（参数可选值） |
 | `--full` | 与 `--rollback` 配合：整库恢复（库 + 正文 + 任务）。**必须**与 `--rollback` 同用，单独给会报错退出 | 关 |
 | `--backup-dir` | 备份目录（**仅本脚本有**；`migrate.py` 无此参数）：新备份写进 `<该目录>/session/`；查找/回滚时作为**额外**搜索根，仍会回退扫描两个版本的标准目录 | - |
 
 > 未给 `--session-id` 时进入交互式向导；此时 `--mode` / `--yes` / `--dry-run` / `--target-uid` / `--backup-dir` / `--assume-clients-closed` / `--on-conflict` / `--from` / `--to` / `--query` 同样会透传（此前在向导路径被静默丢弃）。
 
 回滚精确到单条，不影响其他对话：`python3 scripts/migrate_session.py --rollback <TAG>`。
+
+**分组归属同步与修复**：迁移（跨版本或同版本跨账号）会把 `space_id` 重映射到目标账号名下的存活分组（优先复用路径/名称匹配的已有分组，无匹配时复制源分组并置为存活状态），回滚会一并清理本次复制的分组。若用旧版工具迁移后遇到「能搜到、能继续，但分组和最近里都不显示」，在**关闭客户端**后执行：
+
+```bash
+python3 scripts/migrate_session.py --repair-spaces --dry-run   # 先看会发现什么，不改库
+python3 scripts/migrate_session.py --repair-spaces --yes       # 执行修复（自动整库快照）
+python3 scripts/migrate_session.py --backups                   # 可看到分组引用修复备份
+python3 scripts/migrate_session.py --rollback <修复备份TAG>     # 需要时整库快照回滚该次修复
+```
 
 > ⚠️ **平台说明**：单对话迁移的**完整跨版本链路仅 Windows 实测通过**（Windows 11 + Python 3.13）。
 > macOS 已部分验证（2026-09-21）：`--list` 在国内版真实数据 fixture 上工作正常（含中文名渲染、
@@ -406,8 +416,9 @@ python3 scripts/migrate_project.py --rollback <TAG>                      # 回�
 
 | 数据 | 说明 |
 |:---|:---|
-| sessions + session_usage 表行 | `user_id` / `cwd` 在导入侧改写 |
-| `projects/{slug}/` 正文 | `.jsonl` + `.meta.json` + `.file-rollback.ndjson` |
+| sessions + session_usage 表行 | `user_id` / `cwd` 在导入侧改写；`space_id` 重映射到目标账号名下的存活分组（优先按新路径 `new_cwd` 匹配已有分组，无匹配时复制分组） |
+| `spaces.json`（附加分组记录） | 导出时随包记录会话所属分组的名称与目录；导入按列交集与存活状态重建（旧包无此文件也能导入；文件损坏只忽略分组记录、不影响会话导入；`format_version` 不变） |
+| `projects/{slug}/` 正文 | `.jsonl` + `.meta.json` + `.file-rollback.ndjson`（包内缺某会话主 `.jsonl` 时，覆盖导入该会话会被拒绝以保护本地正文，返回非零退出码） |
 | `tool-results/` 目录 | 大工具输出外溢处，整目录打包 |
 | `todos/` + `tasks/` | 任务数据 |
 | `{项目}/.workbuddy/` 工作区记忆 | 默认包含，`--no-workspace-memory` 排除 |
@@ -585,9 +596,11 @@ workbuddy-account-migrate/
 ├── SKILL.md                               # WorkBuddy Skill 描述符
 ├── TOPICS.md                              # 专题索引（给 Skill / AI 检索用）
 ├── scripts/
+│   ├── spaces_common.py                   # 分组（spaces）公共模块：三个脚本共享的单一事实源
 │   ├── migrate.py                         # 整账号迁移（同版本内）
 │   ├── migrate_session.py                 # 单对话迁移（支持跨版本，v1.6）
-│   └── migrate_project.py                 # 跨设备项目导出/导入（v1.7）
+│   ├── migrate_project.py                 # 跨设备项目导出/导入（v1.7）
+│   └── force-relogin.sh                   # 强制重登辅助脚本
 ├── tests/
 │   ├── prepare_fixture.py                 # 构造临时测试 fixture（只读复制真实数据）
 │   ├── run_tests.py                       # 端到端 + 单元级测试（用例数随 fixture 内容浮动，以运行末尾输出为准）
@@ -637,7 +650,7 @@ workbuddy-account-migrate/
   `last_activity_at` 取较新、源分组软删（`deleted_at` 写入毫秒时间戳，哨兵 -1 = 未删除）
   ③迁移前后 WAL checkpoint + 另开只读连接复核源账号归零与悬挂 `space_id`。
 - **兼容**：库里没有 `spaces` 表（旧版本客户端）时自动跳过，不影响原有流程。
-- **诊断**：`--diagnose` 账号分布表新增 `Spaces` 列。
+- **诊断**：`--diagnose` 账号分布表新增 `Spaces` 列；账号发现同时纳入 `spaces` 里的分组主账号与当前登录账号（无会话的分组账号/刚切换的新空账号不再漏列，单账号 `--diagnose` 按约定返回退出码 `3`）。
 
 **改进：账号列表显示昵称（issue #14）**
 
@@ -648,6 +661,12 @@ workbuddy-account-migrate/
   `storage/user-<uid>-personal/` 下的 UI 缓存只有技能/专家的 `displayName`/`avatarUrl`；
   `auth/workbuddy-desktop.info` 是 `$wbEncrypted` 密文；日志里只出现过当前账号的 `nickname`）。
   这条提示是为了避免「脚本没读」和「本地真没有」被混为一谈。
+
+**加固：分组引用可见性（space_id）、回滚与路径安全**
+
+- **单对话迁移（`migrate_session.py`）**：跨版本及同版本跨账号 move/copy 都会把 `space_id` 重映射到目标账号名下的**存活**分组（源分组已软删时复制为存活新组，不带着软删时间戳）；复制分组与 session 写入在同一事务内，精确回滚清理复制的分组（已易主或有其他会话引用时不强删）。`--repair-spaces [domestic|intl|both]` 修复历史遗留的失效分组引用（自动整库快照到 `migrate_backups/repair_spaces/`），修复或检查失败（含空 SQLite 等缺 `sessions` 表的结构异常库）返回非零退出码，快照可用 `--rollback <TAG>` 一键回滚（回滚前先校验快照、为当前库另存唯一命名 `prefull_rollback[_N].db` 保护快照、先 `wal_checkpoint(TRUNCATE)` 落盘当前库再原子替换，断电/强杀也不丢未落盘数据）。源会话缺主正文 `.jsonl` 时拒绝覆盖目标已有正文（`--dry-run` 预检同样以退出码 1 表示「预检未通过」，正常无风险预览仍退 0）。回滚时源库行与源正文分开处理：源行当前仍存在则不覆盖该行（保护用户新改动与重试幂等），但会从备份补齐缺失的源正文/任务，确认源正文就位后才清理目标侧副本，杜绝两侧正文双丢；源库打不开则在改动目标前直接中止。任务目录拒绝符号链接/目录联接跳转。跨版本整账号 `migrate.py` 的会话与分组迁移在同一事务内原子提交，提交后验证未通过返回非零退出码。整账号同名合并/一致性修复在目标库按 `spaces.device_id` 对应的本机设备标识（优先读数据根 `device-id` 文件，已在真实客户端实测与 `spaces.device_id` 完全一致）写入分组。
+- **项目导入（`migrate_project.py`）**：导出附带 `spaces.json` 分组记录；导入重映射分组归属、复用已有分组时避免重复复制，包内缺主 `.jsonl` 的会话拒绝破坏性覆盖以保护本地正文；`spaces.json` 损坏只降级分组记录，不中断会话导入。
+- **整账号迁移（`migrate.py`）**：同名合并不再硬编码 `space_folders.type/display_name`（修复国际版缺列时迁移中断）、只移动存活分组；同名合并把 `space_id` 指向源同名分组的会话中 `user_id` 属于源账号**或**目标账号的行改挂到目标同名分组（既覆盖本次刚迁入的原源会话，也会顺带修正目标账号原有但此前错挂到源分组的会话；第三方账号会话不动）；失效分组引用一致性修复会调整目标账号下仍指向软删/不存在/他人分组的会话；备份 API 失败时改用 `VACUUM INTO` 导出含 WAL 的一致性快照（失败即中止迁移，绝不裸拷主库丢 WAL）；`--target`/`--source` 与回滚 `meta.target_uid` 强制拒绝路径越界成分。
 
 #### v1.7.1 (2026-11-09)
 
@@ -948,7 +967,7 @@ All three scripts share this table. `3` (nothing was changed) is returned by `mi
 | `0` | Something was actually migrated / rolled back |
 | `1` | Error or incomplete (including: `migrate_session.py` found no DB in the source or target edition — wrong edition; `migrate_project.py` failed to import some sessions; the user cancelled at a confirmation prompt) |
 | `2` | Blocked by the "clients must be closed" check (a client is running, or detection was unreliable and no `--force` / `--assume-clients-closed` was given) |
-| `3` | **Nothing was changed**: `migrate.py` had nothing to migrate (the source account really has no session / memory / connector, *or* it had data already identical to the target); `migrate_project.py` had no sessions to import (all skipped) |
+| `3` | **Nothing was changed**: `migrate.py` had nothing to migrate (the source account really has no session / memory / connector / spaces, *or* it had data already identical to the target, with no space-reference consistency fixes either), or `--diagnose` found only one account; `migrate_project.py` had no sessions to import (all skipped) |
 
 > ⚠️ Do not treat exit code `0` as "data was definitely moved" in automation, and do not treat `3` as a failure: it means nothing was changed. Rule of thumb: `0` → success, `3` → skipped, anything else → failure.
 >
@@ -959,6 +978,7 @@ All three scripts share this table. `3` (nothing was changed) is returned by `mi
 | Data | How | Strategy |
 |:---|:---|:---|
 | Session history | SQLite `user_id` field | UPDATE to new account |
+| Spaces (groups) | `workbuddy.db` `spaces` table (+ `space_folders`) | **v1.8.0+**: update `user_id` for live groups; merge same-name groups into the target's (sessions' `space_id` repointed, `space_folders` merged, source group soft-deleted); consistency pass fixes sessions still pointing to soft-deleted/missing/other-user spaces |
 | Long-term Memory | `~/.workbuddy/memory/{uid}_memory.md` | Append + deduplicate |
 | MCP Connectors | `~/.workbuddy/connectors/{uid}/mcp.json` | JSON deep merge |
 | Cloud channel mapping | `edge-sync-mapping*.db` → `msg_channel` | v1.6.3: drop the old account's rows so EdgeSync re-uploads under the new account (restored on rollback; `--keep-cloud-mapping` opts out) |
@@ -1124,7 +1144,8 @@ python3 scripts/migrate_session.py --from domestic --to intl --session-id <ID>
 | `--yes` | skip confirmation prompts — conflict handling is governed by `--on-conflict`; `ask` degrades to `skip` when combined with `--yes` | off |
 | `--force` | skip the "clients must be closed" check | off |
 | `--assume-clients-closed` | gentler than `--force` and accepted by all three scripts: continues only when process **detection itself fails**; still blocks when a client is actually detected running | off |
-| `--backups` / `--rollback TAG` | list backups / roll back (prefix accepted) | - |
+| `--backups` / `--rollback TAG` | list backups / roll back (prefix accepted; also works for `--repair-spaces` repair backups) | - |
+| `--repair-spaces [domestic\|intl\|both]` | repair dangling / mis-owned `space_id` references from earlier migrations (symptom: searchable and continuable, but hidden from both groups and recent). Defaults to `both`; supports `--dry-run` (under default `both`, editions without a `workbuddy.db` are skipped as not-installed/logged-out; explicitly naming a version with no DB exits non-zero, and any DB read error exits non-zero even in dry-run); takes a full-DB snapshot first into `migrate_backups/repair_spaces/<TAG>/` and can be undone with `--rollback <TAG>` (rollback validates the snapshot and saves a `prefull_rollback.db` safety snapshot of the current DB first) | `both` |
 | `--full` | with `--rollback` only: whole-DB restore (DB + transcript + tasks). On its own it **errors out** | off |
 | `--backup-dir` | backup dir (**this script only** — `migrate.py` has no such flag): new backups go to `<dir>/session/`; also an **extra** search root when looking up / rolling back | - |
 
@@ -1139,7 +1160,15 @@ python3 scripts/migrate_session.py --rollback 20260922000000_domestic2intl_12345
 python3 scripts/migrate_session.py --rollback <TAG> --full     # whole-DB restore
 ```
 
-Rollback is precise to that one conversation — other conversations are untouched.
+Rollback is precise to that one conversation — other conversations are untouched. Group ownership (`space_id`) is remapped to a live group under the target account during migration (cross-edition and same-edition cross-account), and precise rollback cleans up copied groups accordingly (relying on the whole-DB snapshot in `--full` mode).
+
+If a conversation migrated with an older version of the tool is **searchable and continuable but missing from both groups and recent**, close the client and run:
+
+```bash
+python3 scripts/migrate_session.py --repair-spaces --dry-run   # preview only
+python3 scripts/migrate_session.py --repair-spaces --yes       # apply (takes a full-DB snapshot)
+python3 scripts/migrate_session.py --rollback <REPAIR_TAG>     # restore the pre-repair snapshot
+```
 
 > ℹ️ **`--full` scope**: the whole-DB restore puts the databases the migration **actually touched** back to the pre-migration state (DB + transcript + tasks), so anything created after the migration is lost — the script says so before you confirm. In `copy` mode the source edition was deliberately kept and was never modified, so `--full` does **not** restore it (it prints a ⏭️ line saying it skipped); only the target is restored.
 
@@ -1245,7 +1274,7 @@ python3 scripts/migrate_project.py --rollback <TAG>
 
 **Scope**: the tool only packs and unpacks. How you transfer the file (AirDrop / USB / scp), where the project lives on the target machine, which account you log in with — all up to you. On import, `user_id` is rewritten to the **target machine's login account**, `cwd` and in-transcript paths are remapped to the new path automatically.
 
-**Package contents**: session + usage rows, transcripts (`projects/{slug}/`), `tool-results/`, `todos/`, `tasks/`, and the project's `.workbuddy/` workspace memory (opt out with `--no-workspace-memory`). Account-level memory/connectors are **out of scope**.
+**Package contents**: session + usage rows (`space_id` remapped to a live group under the target account on import), an optional `spaces.json` extra member carrying the sessions' own group metadata (older tools ignore it, `format_version` unchanged; a corrupt `spaces.json` is skipped with a warning rather than aborting the import), transcripts (`projects/{slug}/`), `tool-results/`, `todos/`, `tasks/`, and the project's `.workbuddy/` workspace memory (opt out with `--no-workspace-memory`). Account-level memory/connectors are **out of scope**. Overwrite imports keep a valid existing local `space_id`; if the package lacks a session's main `.jsonl` transcript, an `overwrite` of that session is **rejected** to protect the local transcript (local DB row and files are left untouched, and import exits non-zero).
 
 **Conflict semantics**: same-id conflicts default to `--on-conflict ask` — asked per session in a TTY, and **degraded to skip without a TTY** (nothing is overwritten automatically; pass `--on-conflict overwrite` for "re-import never duplicates"). Same-title-different-id defaults to skip; non-interactive terminals degrade to skip unless `--on-conflict overwrite` is given. Imports are backed up and reversible via `--rollback <TAG>`.
 
@@ -1270,6 +1299,26 @@ python3 scripts/migrate_project.py --rollback <TAG>
 
 
 ### Changelog
+
+#### v1.8.0 (2026-12-15)
+
+**New: migrate space (group) ownership — fixes issue #15**
+
+- **Symptom**: after a whole-account migration, groups and sessions show on the left, but the migrated group names are missing from "New Task → Choose group".
+- **Root cause**: `spaces` rows carry `user_id`, and migration only updated `sessions.user_id`. The left sidebar renders via `sessions.space_id`, while group pickers filter by `spaces.user_id`. On the reporting machine, 21 of 22 groups still belonged to the old account, with 178 sessions pointing at them.
+- **Fix**: new `migrate_spaces()` moves ownership of live groups to the target account and merges same-name groups (sessions' `space_id` repointed, `space_folders` merged without duplicates, `last_activity_at` maxed, source group soft-deleted with `deleted_at` sentinel `-1` meaning not deleted — `NULL` from older databases is also treated as alive). Only sessions belonging to the source account (plus those original source sessions already moved under the target account during this run) are repointed — never third-party sessions; soft-deleted source groups stay with the source account rather than polluting the target.
+- **Compatibility & diagnostics**: skips cleanly when the DB has no `spaces` table (older clients); `--diagnose` adds a `Spaces` column; account discovery now includes `spaces` owners and the current login uid (so a space-only account or a freshly switched empty account is listed, and single-account `--diagnose` returns exit code `3` as documented).
+
+**Improvement: nicknames in account lists (issue #14)**
+
+- `--diagnose` and the interactive wizard tag the **currently logged-in client account** with its nickname (read from `storage/skeleton/account-snapshot.json` → `primary.nickname`).
+- Other accounts show their uid with an explicit note that no nickname is cached locally — local data sources were checked and only the primary login account's nickname is stored.
+
+**Hardening: group reference visibility (`space_id`), rollback and path safety**
+
+- **Single-session migration (`migrate_session.py`)**: cross-edition migrations and same-edition cross-account `move`/`copy` remap `space_id` to a **live** group owned by the target account (soft-deleted source groups are copied as new alive groups with `deleted_at = -1`); group copies happen in the same DB transaction as the session write, and precise rollback removes copied groups unless another session still references them or ownership changed. New `--repair-spaces [domestic|intl|both]` fixes invalid `space_id` references left by older runs (full-DB snapshot saved under `migrate_backups/repair_spaces/` and restorable via `--rollback <TAG>`; failed/incomplete repairs exit non-zero). source rows lacking a main `.jsonl` are refused when overwriting existing target bodies (`--dry-run` also exits 1 to signal pre-check rejection, while safe dry-run previews still exit 0); rollback treats source DB rows and source files independently — if the source row still exists it is never overwritten, while missing source `.jsonl`/task files are restored from backup and verified present *before* target copies are removed (preventing both-sides loss and making re-runs idempotent); if the source DB cannot be opened, rollback aborts before touching the target; task directories that are symlinks/junctions are refused; `--repair-spaces` rollback checkpoints the current DB (`wal_checkpoint(TRUNCATE)`), keeps uniquely named `prefull_rollback[_N].db` safety snapshots without overwriting older ones, and atomically replaces the DB so power loss or hard kill in the sidecar-replacement window cannot lose committed data; `migrate.py` commits session and space changes in one atomic transaction and exits non-zero if post-commit verification fails.
+- **Cross-device project import (`migrate_project.py`)**: exports an extra `spaces.json` member with the sessions' own groups; import remaps `space_id` with shared in-memory indexing (no duplicate group copies), keeps valid local `space_id` on overwrite, tolerates a corrupt `spaces.json` with a warning, and **refuses destructive `overwrite`** (leaving local DB row and files intact and exiting non-zero) when the package lacks a session's main `.jsonl` transcript.
+- **Whole-account migration (`migrate.py`)**: same-name merging no longer hard-codes `space_folders.type/display_name` (fixing mid-migration aborts on international-edition schemas) and repoints sessions pointing to the source group whose `user_id` is `IN (source_uid, target_uid)` — covering both the just-migrated original source sessions and any pre-existing target-owned sessions that had wrongly referenced the source group, while never touching third-party sessions; group-reference consistency fixes adjust the target account's sessions that still point to soft-deleted/missing/other-user groups and now count as real changes so backups are not deleted as "nothing to do". If the SQLite backup API fails, `_backup_db` falls back to `VACUUM INTO` (a consistent export that includes un-checkpointed WAL data) and aborts rather than making a raw file copy; `--target`/`--source` and rollback `meta.target_uid` strictly reject path-traversal components.
 
 #### v1.7.1 (2026-11-09)
 
