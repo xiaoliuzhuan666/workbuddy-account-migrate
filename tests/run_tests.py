@@ -62,6 +62,11 @@ import prepare_fixture  # noqa: E402
 
 PY = sys.executable
 PASS, FAIL = [], []
+
+# 测试结构性 home 防呆（评审 S-D#1 / K18）：本进程及所有子进程一律开启 guard，
+# 任何解析/绑定到真实 ~/.workbuddy 或 ~/.workbuddy-ai 的代码立即抛 RuntimeError，
+# 从结构上杜绝「测试忘设临时 home 覆盖真实库」类事故重演。
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
 _CLEANED = False   # _finish 成功清理后置真，atexit 不再重复删
 
 # 测试 helper 打开的 sqlite 连接统一登记，进程退出时兜底关闭。
@@ -97,8 +102,8 @@ def _new_conn(db):
     return c
 
 
-def _close_open_conns():
-    while _OPEN_CONNS:
+def _close_open_conns(keep=0):
+    while len(_OPEN_CONNS) > keep:
         try:
             _OPEN_CONNS.pop().close()
         except Exception:
@@ -113,6 +118,11 @@ def run(args, env_home, stdin=None):
     env = dict(os.environ)
     env["WORKBUDDY_MIGRATE_HOME"] = str(env_home)
     env["PYTHONIOENCODING"] = "utf-8"
+    # 剥掉沙箱注入的 PYTHONPATH（与 run_dual_edition_tests._env 同一处理）：
+    # 脚本的 _strip_sandbox_shim 检测到它会 os.execv re-exec 自身，而 Windows
+    # 上 execv 是「派生新进程 + 原进程立即退出 0」——子进程真实退出码被吞掉，
+    # 所有「预期非零退出」的断言在 WorkBuddy 会话内跑会假红。
+    env.pop("PYTHONPATH", None)
     return subprocess.run(
         [PY, str(SCRIPT)] + args,
         env=env, capture_output=True, text=True,
@@ -408,6 +418,16 @@ def main():
 
     # ---------- 3. move 迁移 ----------
     print("\n[3] move 模式跨版本迁移")
+    # 源对话的分组引用：迁移后必须指向目标账号名下真实存在的分组，
+    # 否则侧栏不渲染（能搜到、能继续，但分组/最近里隐身 —— 本次修复的 bug）
+    _src_space = None
+    _c = _conn(str(home / ".workbuddy" / "workbuddy.db"))
+    try:
+        if any(r[1] == "space_id" for r in _c.execute("PRAGMA table_info(sessions)")):
+            _r = _c.execute("SELECT space_id FROM sessions WHERE id = ?", (sid,)).fetchone()
+            _src_space = _r[0] if _r else None
+    finally:
+        _c.close()
     r = run(["--from", "domestic", "--to", "intl", "--session-id", sid,
              "--mode", "move", "--yes", "--force", "--on-conflict", "overwrite"], home)
     check("move 迁移成功", r.returncode == 0, r.stderr[-500:])
@@ -418,6 +438,22 @@ def main():
         intl_uid = _current_uid(home, "intl")
         check("user_id 已改写为目标账号", intl_uid and row[1] == intl_uid,
               f"got={row[1]} want={intl_uid}")
+        if _src_space:
+            _c = _conn(str(home / ".workbuddy-ai" / "workbuddy.db"))
+            try:
+                _has_spaces = _c.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spaces'"
+                ).fetchone()
+                if _has_spaces:
+                    _ok = _c.execute(
+                        "SELECT COUNT(*) FROM sessions s JOIN spaces sp ON s.space_id = sp.id "
+                        "WHERE s.id = ? AND sp.user_id = s.user_id "
+                        "AND (sp.deleted_at IS NULL OR sp.deleted_at = -1)", (sid,)
+                    ).fetchone()[0]
+                    check("迁移后 space_id 指向目标账号名下存活分组", _ok == 1,
+                          f"space_id={_c.execute('SELECT space_id FROM sessions WHERE id=?', (sid,)).fetchone()[0]}")
+            finally:
+                _c.close()
     check("源库已删除该对话", db_rows(home, "domestic", sid) is None)
     check("源文件已删除", len(project_files(home, "domestic", sid)) == 0)
     check("目标正文文件已复制", len(project_files(home, "intl", sid)) >= 1,
@@ -1058,17 +1094,1146 @@ def _account_backup_tags(home, edition="domestic"):
     if not base.exists():
         return []
     return sorted(d.name for d in base.iterdir() if d.is_dir() and d.name != "session")
+def _r4_review_regressions(tmp_root, scripts_dir=None):
+    """第四轮外部复查（S-A/S-B/S-C/S-D）回归测试集（自包含，全部指向临时目录）
+
+    安全约束：所有子进程 env 强制 WORKBUDDY_MIGRATE_HOME 指向 tmp_root 下临时目录并剥离
+    PYTHONPATH；进程内调用前显式设置临时 env 并断言 resolve 路径在临时目录下。
+    """
+    import contextlib
+    import io
+    import json
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+    import time
+    import hashlib
+    from pathlib import Path
+
+    passed, failed = [], []
+    def check(name, cond, detail=""):
+        if cond:
+            passed.append(name)
+            print(f"  ✅ {name}")
+        else:
+            failed.append(name)
+            print(f"  ❌ {name}" + (f" — {str(detail)[:300]}" if detail else ""))
+
+    tmp_root = Path(tmp_root).resolve()
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    PY = sys.executable
+    REPO_SCRIPTS = Path(__file__).resolve().parent if "__file__" in globals() else None
+    # __file__ 在 exec 内嵌时可能指向 tests/run_tests.py，统一用仓库 scripts 绝对路径推导
+    SCRIPTS = Path(scripts_dir) if scripts_dir else Path(__file__).resolve().parent.parent / "scripts"
+    MS_SCRIPT = SCRIPTS / "migrate_session.py"
+    MIG_SCRIPT = SCRIPTS / "migrate.py"
+    MP_SCRIPT = SCRIPTS / "migrate_project.py"
+
+    sys.path.insert(0, str(SCRIPTS))
+    import migrate_session as ms
+    import migrate as mig
+    import migrate_project as mp
+    import spaces_common as sc
+
+    def run_py(script, home, *args, timeout=60):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("PYTHONPATH", None)
+        env["WORKBUDDY_MIGRATE_HOME"] = str(home)
+        env["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+        return subprocess.run([PY, str(script), *args], env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+    def run_driver(home, body_code, timeout=60):
+        """在隔离子进程内执行一段 Python 代码（自动设好临时 WORKBUDDY_MIGRATE_HOME）"""
+        driver = tmp_root / f"drv_{abs(hash(body_code))}_{int(time.time()*1000000)%1000000}.py"
+        driver.write_text(body_code, encoding="utf-8")
+        try:
+            return run_py(driver, home)
+        finally:
+            driver.unlink(missing_ok=True)
+
+    UID_A = "11111111-1111-1111-1111-111111111111"
+    UID_B = "22222222-2222-2222-2222-222222222222"
+    UID_C = "33333333-3333-3333-3333-333333333333"
+
+    def mk_wb(home, ed, uid, sid=None, cwd="C:/proj/r4", title="测试会话",
+              with_usage=True, with_spaces=True, with_sp_col=True, extra_sql=""):
+        root = Path(home) / (".workbuddy" if ed == "domestic" else ".workbuddy-ai")
+        (root / "storage" / "skeleton").mkdir(parents=True, exist_ok=True)
+        (root / "storage" / "skeleton" / "account-snapshot.json").write_text(
+            json.dumps({"primary": {"uid": uid}}), encoding="utf-8")
+        (root / "sessions").mkdir(exist_ok=True)
+        (root / "tasks").mkdir(exist_ok=True)
+        db = root / "workbuddy.db"
+        c = sqlite3.connect(str(db))
+        c.execute("PRAGMA journal_mode=WAL")
+        sp_col_sql = "space_id TEXT," if with_sp_col else ""
+        c.execute(f"""CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT, custom_title TEXT,
+            status TEXT, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER,
+            last_activity_at INTEGER, {sp_col_sql} model TEXT)""")
+        if with_usage:
+            c.execute("CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER, size INTEGER)")
+        if with_spaces:
+            c.execute("""CREATE TABLE spaces (
+                id TEXT PRIMARY KEY, user_id TEXT, name TEXT, device_id TEXT,
+                primary_folder_path TEXT, create_folder_path TEXT,
+                created_at INTEGER, updated_at INTEGER, deleted_at INTEGER DEFAULT -1,
+                last_activity_at INTEGER)""")
+            c.execute("CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER DEFAULT 0)")
+        c.execute("CREATE TABLE workspaces (path TEXT, last_opened_at INTEGER)")
+        if sid:
+            cols = ["id", "cwd", "user_id", "title", "status", "created_at", "updated_at", "last_activity_at"]
+            vals = [sid, cwd, uid, title, "completed", 100, 100, 100]
+            if with_sp_col:
+                cols.append("space_id")
+                vals.append(None)
+            c.execute(f"INSERT INTO sessions ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})", vals)
+            if with_usage:
+                c.execute("INSERT INTO session_usage (session_id, used, size) VALUES (?, 10, 100)", (sid,))
+            # 写一条正文文件
+            slug = ms.cwd_to_slug(cwd)
+            jd = root / "projects" / slug
+            jd.mkdir(parents=True, exist_ok=True)
+            (jd / f"{sid}.jsonl").write_text(
+                json.dumps({"sessionId": sid, "body": f"BODY_OF_{sid}"}) + "\n", encoding="utf-8")
+        if extra_sql:
+            c.executescript(extra_sql)
+        c.commit()
+        c.close()
+        return root, db
+
+    def q(db, sql, params=()):
+        c = sqlite3.connect(str(db))
+        try:
+            return c.execute(sql, params).fetchall()
+        finally:
+            c.close()
+
+    def last_session_backup(home, ed="intl"):
+        bd = Path(home) / (".workbuddy" if ed == "domestic" else ".workbuddy-ai") / "migrate_backups" / "session"
+        if not bd.exists():
+            return None
+        dirs = [d for d in bd.iterdir() if d.is_dir() and (d / "meta.json").exists()]
+        return sorted(dirs, key=lambda d: (d.stat().st_mtime_ns, d.name))[-1] if dirs else None
+
+    # ===================== K13：create_backup 先校验后建目录 =====================
+    os.environ["WORKBUDDY_MIGRATE_HOME"] = str(tmp_root)
+    ep_fake = ms.resolve_edition("domestic")
+    k13_root = tmp_root / "k13_bk_root"
+    k13_raised = False
+    try:
+        ms.create_backup(ep_fake, ep_fake, {"id": "..\\evil"}, None, "..\\evil_k13", "copy",
+                         backup_root=str(k13_root))
+    except RuntimeError:
+        k13_raised = True
+    check("K13：create_backup 在 mkdir 前拒绝非法 session_id（根外零目录创建）",
+          k13_raised and (not k13_root.exists() or not list(k13_root.rglob("*"))))
+
+    # ===================== K21 / K20 / K19：公共模块与索引、device_id =====================
+    check("K21：三个脚本共用路径归一函数，项目和会话工具共用 SpaceIndex",
+          ms.SpaceIndex is mp.SpaceIndex is sc.SpaceIndex
+          and mig._norm_fs_path is ms._norm_fs_path is mp._norm_fs_path is sc.norm_fs_path)
+    _cm = sqlite3.connect(":memory:")
+    _cm.executescript(
+        "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, primary_folder_path TEXT,"
+        " create_folder_path TEXT, deleted_at INTEGER DEFAULT -1, last_activity_at INTEGER, created_at INTEGER);"
+        "CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER DEFAULT 0);"
+        "INSERT INTO spaces (id,user_id,name,primary_folder_path,deleted_at,last_activity_at) VALUES ('oth','u1','默认','/other/p',-1,100);"
+        "INSERT INTO spaces (id,user_id,name,deleted_at,last_activity_at) VALUES ('nop','u1','默认',-1,10);")
+    _idx = sc.SpaceIndex(_cm, "u1")
+    check("K20：SpaceIndex 零路径时不做名称兜底（不误挂同名组）",
+          _idx.find_by_paths(["", None], "默认") is None)
+    check("K20：SpaceIndex 只把无路径同名空组纳入名称兜底（不挂有其它路径同名组）",
+          (_idx.find_by_paths(["/my/p"], "默认") or {}).get("id") == "nop")
+    _cm.close()
+
+    # K19：device_id 三级优先级测试（第①②级与非法文件回退）
+    ddir1 = tmp_root / "dev_case1"
+    ddir1.mkdir()
+    _u1 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    _u2 = "11112222-3333-4444-5555-666666666666"
+    _u3 = "99990000-1111-2222-3333-444444444444"
+    (ddir1 / "device-id").write_text(_u1 + "\n", encoding="utf-8")
+    _dc1 = sqlite3.connect(str(ddir1 / "workbuddy.db"))
+    _dc1.execute("CREATE TABLE spaces (id TEXT, user_id TEXT, device_id TEXT, deleted_at INTEGER)")
+    check("K19 ①：目标根目录有合法 device-id 文件时优先取文件 UUID",
+          sc.resolve_local_device_id(_dc1, "u") == _u1)
+    # 文件内容为脏字符串时回退表内合法值
+    (ddir1 / "device-id").write_text("garbage-not-uuid", encoding="utf-8")
+    _dc1.executemany("INSERT INTO spaces VALUES (?, 'u', ?, -1)", [
+        ("a", "bad-string"), ("b", _u2), ("c", _u2), ("d", _u3)])
+    check("K19 ②：文件非 UUID 且表内多条时取计数最多的合法 UUID",
+          sc.resolve_local_device_id(_dc1, "u") == _u2)
+    _dc1.close()
+    ddir2 = tmp_root / "dev_case2"
+    ddir2.mkdir()
+    _dc2 = sqlite3.connect(str(ddir2 / "workbuddy.db"))
+    _dc2.execute("CREATE TABLE spaces (id TEXT, user_id TEXT, device_id TEXT, deleted_at INTEGER)")
+    _g3 = sc.resolve_local_device_id(_dc2, "u")
+    check("K19 ③：空表无文件时生成稳定非空 UUID（非空串）",
+          len(_g3) == 36 and _g3.count("-") == 4 and sc.resolve_local_device_id(_dc2, "u") == _g3)
+    _dc2.close()
+
+    # ===================== K01：回滚重试 / 源行重现正文双丢 / 源库打不开 =====================
+    h_k01a = tmp_root / "k01a"
+    d_root, d_db = mk_wb(h_k01a, "domestic", UID_A, "s_mv_a", cwd="C:/proj/mva")
+    mk_wb(h_k01a, "intl", UID_B)
+    r = run_py(MS_SCRIPT, h_k01a, "--from", "domestic", "--to", "intl", "--session-id", "s_mv_a",
+               "--mode", "move", "--yes", "--force")
+    check("K01 前置：move 迁移成功", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    bp_a = last_session_backup(h_k01a, "intl")
+    # 模拟「第一次回滚已恢复源库行 commit、但源正文尚未恢复就中断」后的状态
+    _ca = sqlite3.connect(str(d_db))
+    _ca.execute("INSERT OR REPLACE INTO sessions (id, cwd, user_id, title, status) VALUES ('s_mv_a', 'C:/proj/mva', ?, '新标题或原行', 'completed')", (UID_A,))
+    _ca.commit(); _ca.close()
+    src_j_a = d_root / "projects" / ms.cwd_to_slug("C:/proj/mva") / "s_mv_a.jsonl"
+    assert not src_j_a.exists(), "前置应为源正文已被 move 删除"
+    rb1 = run_py(MS_SCRIPT, h_k01a, "--rollback", bp_a.name, "--yes", "--force")
+    check("K01/S-A#1：源行已恢复但正文缺失时重跑回滚补齐源正文并正常完成",
+          rb1.returncode == 0 and src_j_a.exists() and "BODY_OF_s_mv_a" in src_j_a.read_text(encoding="utf-8")
+          and not (h_k01a / ".workbuddy-ai" / "projects" / ms.cwd_to_slug("C:/proj/mva") / "s_mv_a.jsonl").exists(),
+          f"rc={rb1.returncode} out={rb1.stdout[-500:]}")
+
+    # 场景 2a：move 后源行重新出现（如云同步拉回库行）但源正文仍被删 → 精确回滚与 --full 都不双丢
+    for use_full in (False, True):
+        hh = tmp_root / ("k01b_full" if use_full else "k01b_prec")
+        dr, ddb = mk_wb(hh, "domestic", UID_A, "s_mv_b", cwd="C:/proj/mvb")
+        ir, idb = mk_wb(hh, "intl", UID_B)
+        r = run_py(MS_SCRIPT, hh, "--from", "domestic", "--to", "intl", "--session-id", "s_mv_b",
+                   "--mode", "move", "--yes", "--force")
+        bpx = last_session_backup(hh, "intl")
+        _cb = sqlite3.connect(str(ddb))
+        _cb.execute("INSERT INTO sessions (id, cwd, user_id, title) VALUES ('s_mv_b', 'C:/proj/mvb', ?, '云同步重现行')", (UID_A,))
+        _cb.commit(); _cb.close()
+        args = ["--rollback", bpx.name, "--yes", "--force"] + (["--full"] if use_full else [])
+        rbx = run_py(MS_SCRIPT, hh, *args)
+        src_j = dr / "projects" / ms.cwd_to_slug("C:/proj/mvb") / "s_mv_b.jsonl"
+        dst_j = ir / "projects" / ms.cwd_to_slug("C:/proj/mvb") / "s_mv_b.jsonl"
+        check(f"K01/S-C#1：源行重现但正文缺失时 {'--full' if use_full else '精确'}回滚补齐源正文、不双丢且退 0",
+              rbx.returncode == 0 and src_j.exists() and "BODY_OF_s_mv_b" in src_j.read_text(encoding="utf-8")
+              and not dst_j.exists() and q(ddb, "SELECT COUNT(*) FROM sessions WHERE id='s_mv_b'")[0][0] == 1,
+              f"rc={rbx.returncode} src_j={src_j.exists()} dst_j={dst_j.exists()} out={rbx.stdout[-500:]}")
+
+    # 场景 3：源库打不开时回滚非零退出、目标侧行与正文分毫不动
+    h_k01c = tmp_root / "k01c"
+    dr_c, _ = mk_wb(h_k01c, "domestic", UID_A, "s_mv_c", cwd="C:/proj/mvc")
+    ir_c, idb_c = mk_wb(h_k01c, "intl", UID_B)
+    run_py(MS_SCRIPT, h_k01c, "--from", "domestic", "--to", "intl", "--session-id", "s_mv_c",
+           "--mode", "move", "--yes", "--force")
+    bp_c = last_session_backup(h_k01c, "intl")
+    # 把源库改名为备份（路径不存在 → mode=ro 打不开）模拟源库当前不可读
+    dr_db = dr_c / "workbuddy.db"
+    dr_db.rename(dr_c / "workbuddy.db.hidden")
+    for suf in ("-wal", "-shm"):
+        p = Path(str(dr_db) + suf)
+        if p.exists():
+            p.rename(dr_c / ("workbuddy.db.hidden" + suf))
+    rb_c = run_py(MS_SCRIPT, h_k01c, "--rollback", bp_c.name, "--yes", "--force")
+    dst_j_c = ir_c / "projects" / ms.cwd_to_slug("C:/proj/mvc") / "s_mv_c.jsonl"
+    check("K01/S-C#1 附带：源库打不开时回滚在改目标前中止（目标行与正文完好、非零退出）",
+          rb_c.returncode != 0 and dst_j_c.exists()
+          and q(idb_c, "SELECT COUNT(*) FROM sessions WHERE id='s_mv_c'")[0][0] == 1
+          and "源数据库当前无法只读连接" in rb_c.stdout, f"rc={rb_c.returncode} out={rb_c.stdout[-400:]}")
+
+    # 源记录、正文、任务和两侧快照独立失效，任何一步都不能清理目标。
+    h_gate = tmp_root / "rollback-gate"
+    root_s, db_s = mk_wb(h_gate, "domestic", UID_A, "gate")
+    root_t, db_t = mk_wb(h_gate, "intl", UID_B)
+    task = Path("tasks/gate/data")
+    (root_s / task).parent.mkdir()
+    (root_s / task).write_bytes(b"task")
+    moved = run_py(MS_SCRIPT, h_gate, "--from", "domestic", "--to", "intl",
+                   "--session-id", "gate", "--mode", "move", "--yes", "--force")
+    bp_gate = last_session_backup(h_gate)
+    assert moved.returncode == 0 and bp_gate, moved.stdout[-500:]
+    gate_args = ("--rollback", bp_gate.name, "--yes", "--force")
+    body = Path("projects") / ms.cwd_to_slug("C:/proj/r4") / "gate.jsonl"
+
+    def target_intact():
+        return (q(db_t, "SELECT id FROM sessions") == [("gate",)]
+                and (root_t / body).is_file() and (root_t / task).read_bytes() == b"task")
+
+    for backup_name in ("snapshot_src.db", "snapshot_dst.db", "src_session.json"):
+        bad = bp_gate / backup_name
+        orig = bad.read_bytes()
+        try:
+            bad.write_bytes(b"broken")
+            extra = [] if backup_name.endswith("json") else ["--full"]
+            rr = run_py(MS_SCRIPT, h_gate, *gate_args, *extra)
+            check(f"{backup_name} 损坏时拒绝回滚，源库不动且目标完整",
+                  rr.returncode == 1 and not q(db_s, "SELECT id FROM sessions")
+                  and target_intact() and "Traceback" not in rr.stderr, rr.stdout[-250:])
+        finally:
+            bad.write_bytes(orig)
+
+    meta_path = bp_gate / "meta.json"
+    old_meta = meta_path.read_bytes()
+    for entries in ([], [{"path": str(root_t / body)}]):
+        meta = json.loads(old_meta)
+        meta["override_files"] = entries
+        problems = []
+        ms._sanitize_restore_paths(meta, (root_t / "projects", root_s / "projects"), problems,
+                                   field_policies={"override_files": ((root_t / "projects",), [])})
+        check(f"override_id 缺失且有 {len(entries)} 项时按清单内容处理",
+              bool(problems) == bool(entries) and not meta["override_files"])
+    meta = json.loads(old_meta)
+    meta["override_files"] = [{"path": str(root_t / body)}]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    rr = run_py(MS_SCRIPT, h_gate, *gate_args)
+    meta_path.write_bytes(old_meta)
+    check("CLI 缺少 override_id 时受控拒绝并保留目标",
+          rr.returncode == 1 and "缺少合法的 override_id" in rr.stdout
+          and "Traceback" not in rr.stderr and target_intact())
+
+    driver_header = f"""
+import sys, os
+from pathlib import Path
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_session as ms
+"""
+    for fault in ("body", "task", "probe", "replace"):
+        rr = run_driver(h_gate, driver_header + f"""
+fault = "{fault}"
+def partial(src, dst):
+    dst.write_bytes(b"partial")
+    return False
+if fault == "body":
+    ms.safe_copy = partial
+elif fault == "task":
+    ms.copy_tree = partial
+elif fault == "probe":
+    ms._session_exists_in_db = lambda *a: next(probes)
+    probes = iter([False, None])
+else:
+    orig_replace = os.replace
+    def fail_replace(src, dst):
+        if Path(dst) == Path(r"{db_t}"):
+            raise PermissionError("injected replace failure")
+        return orig_replace(src, dst)
+    os.replace = fail_replace
+ms.rollback("{bp_gate.name}", full=fault != "probe", assume_yes=True)
+""")
+        complete = (not (root_s / body).exists() if fault == "body" else
+                    not (root_s / task).parent.exists() if fault == "task" else
+                    "未能确认源会话" in rr.stdout if fault == "probe" else
+                    "injected replace failure" in rr.stdout and not list(root_t.glob("*.restore-tmp-*")))
+        check(f"回滚注入 {fault} 失败时保留目标且不发布半份数据",
+              rr.returncode == 1 and complete and target_intact() and "Traceback" not in rr.stderr,
+              rr.stdout[-250:] + rr.stderr[-200:])
+    retry = run_py(MS_SCRIPT, h_gate, *gate_args)
+    check("故障消除后重新回滚，源正文及任务完整且目标已清理",
+          retry.returncode == 0 and b"BODY_OF_gate" in (root_s / body).read_bytes()
+          and (root_s / task).read_bytes() == b"task" and not q(db_t, "SELECT id FROM sessions"))
+
+    h_soft = tmp_root / "full-soft"
+    mk_wb(h_soft, "domestic", UID_A, "incoming")
+    soft_root, soft_db = mk_wb(h_soft, "intl", UID_B, "previous")
+    previous = soft_root / body.with_name("previous.jsonl")
+    previous_bytes = previous.read_bytes()
+    copied = run_py(MS_SCRIPT, h_soft, "--from", "domestic", "--to", "intl",
+                    "--session-id", "incoming", "--mode", "copy", "--on-conflict", "overwrite",
+                    "--yes", "--force")
+    assert copied.returncode == 0 and not previous.exists(), copied.stdout[-500:]
+    restored = run_py(MS_SCRIPT, h_soft, "--rollback", last_session_backup(h_soft).name,
+                      "--full", "--yes", "--force")
+    check("--full 恢复软冲突中被删除的原对话行和正文",
+          restored.returncode == 0 and previous.exists() and previous.read_bytes() == previous_bytes
+          and q(soft_db, "SELECT id FROM sessions") == [("previous",)], restored.stdout[-250:])
+
+    h_intra = tmp_root / "intra-io"
+    _, db_intra = mk_wb(h_intra, "domestic", UID_A, "intra", extra_sql=(
+        f"INSERT INTO spaces(id,user_id,name) VALUES('sp','{UID_A}','test');"
+        "UPDATE sessions SET space_id='sp';"))
+    rr = run_driver(h_intra, driver_header + f"""
+ep = ms.resolve_edition("domestic")
+orig = ms._atomic_write_text
+def inject(path, *args, **kwargs):
+    if path.name == "src_space.json":
+        raise OSError("injected intra failure")
+    return orig(path, *args, **kwargs)
+ms._atomic_write_text = inject
+try:
+    ms._migrate_intra(ep, ms.fetch_session_row(ep, "intra"), "{UID_B}", False, True)
+except OSError as e:
+    print(e)
+""")
+    check("同版本分组快照写失败时账号与分组一起回滚",
+          rr.returncode == 0 and "injected intra failure" in rr.stdout
+          and q(db_intra, "SELECT user_id,space_id FROM sessions") == [(UID_A, "sp")],
+          rr.stdout[-200:] + rr.stderr[-200:])
+
+    # K11⑤ + K07(N07)：源 DELETE 被触发器阻断 → 迁移失败 meta 不含假已删标志 + 回滚保护源新会话
+    h_srcfail = tmp_root / "srcdel_fail"
+    dr_sf, ddb_sf = mk_wb(h_srcfail, "domestic", UID_A, "s_sf1", cwd="C:/proj/sf")
+    ir_sf, idb_sf = mk_wb(h_srcfail, "intl", UID_B)
+    _csf = sqlite3.connect(str(ddb_sf))
+    _csf.execute("CREATE TRIGGER trg_block_del BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'block'); END")
+    _csf.commit(); _csf.close()
+    r_sf = run_py(MS_SCRIPT, h_srcfail, "--from", "domestic", "--to", "intl", "--session-id", "s_sf1",
+                  "--mode", "move", "--yes", "--force")
+    bp_sf = last_session_backup(h_srcfail, "intl")
+    tag_real = bp_sf.name if bp_sf else ""
+    meta_sf = json.loads((bp_sf / "meta.json").read_text(encoding="utf-8")) if bp_sf else {}
+    # 源库新增一条无关会话（测试回滚 --full 不抹源无关新数据）
+    _csf = sqlite3.connect(str(ddb_sf))
+    _csf.execute("INSERT INTO sessions (id, cwd, user_id, title) VALUES ('unrelated_new', 'C:/u', ?, '迁移后新会话')", (UID_A,))
+    _csf.commit(); _csf.close()
+    rb_sf = run_py(MS_SCRIPT, h_srcfail, "--rollback", tag_real, "--full", "--yes", "--force")
+    check("K11⑤/K07：源 DELETE 失败不落假 source_deleted，--full 回滚不抹源库无关新会话且提示真实标签",
+          r_sf.returncode != 0 and bool(bp_sf) and meta_sf.get("source_deleted") is False
+          and tag_real in (r_sf.stdout + r_sf.stderr) and "<备份标签>" not in (r_sf.stdout + r_sf.stderr)
+          and rb_sf.returncode == 0
+          and q(ddb_sf, "SELECT COUNT(*) FROM sessions WHERE id='unrelated_new'")[0][0] == 1
+          and q(ddb_sf, "SELECT COUNT(*) FROM sessions WHERE id='s_sf1'")[0][0] == 1,
+          f"mv_rc={r_sf.returncode} rb_rc={rb_sf.returncode} tag_in_out={tag_real in r_sf.stdout} rb_out={rb_sf.stdout[-400:]}")
+
+    # ===================== K02：回滚按操作隔离路径护栏 =====================
+    # copy：篡改 copied_to 指源正文 → 不删源文件且非零退出
+    h_k02 = tmp_root / "k02"
+    dr2, ddb2 = mk_wb(h_k02, "domestic", UID_A, "s_cp", cwd="C:/proj/k02")
+    ir2, idb2 = mk_wb(h_k02, "intl", UID_B)
+    run_py(MS_SCRIPT, h_k02, "--from", "domestic", "--to", "intl", "--session-id", "s_cp",
+           "--mode", "copy", "--yes", "--force")
+    bp_cp = last_session_backup(h_k02, "intl")
+    mp_cp = bp_cp / "meta.json"
+    m_cp = json.loads(mp_cp.read_text(encoding="utf-8"))
+    src_j2 = dr2 / "projects" / ms.cwd_to_slug("C:/proj/k02") / "s_cp.jsonl"
+    m_cp["copied_to"] = [str(src_j2)]
+    mp_cp.write_text(json.dumps(m_cp), encoding="utf-8")
+    rb_cp = run_py(MS_SCRIPT, h_k02, "--rollback", bp_cp.name, "--yes", "--force")
+    check("K02/S-A#2：跨版本 copy 篡改 copied_to 指向源正文时拒绝删除源文件且非零退出",
+          rb_cp.returncode != 0 and src_j2.exists(), f"rc={rb_cp.returncode}")
+
+    # 非 clone 塞入 new_session_id 指向其他会话文件 → 不允许删除
+    run_py(MS_SCRIPT, h_k02, "--from", "domestic", "--to", "intl", "--session-id", "s_cp",
+           "--mode", "copy", "--yes", "--force")
+    bp_nc = last_session_backup(h_k02, "intl")
+    victim_file = ir2 / "projects" / ms.cwd_to_slug("C:/proj/k02") / "victim_other.jsonl"
+    victim_file.write_text('{"victim":1}\n', encoding="utf-8")
+    m_nc = json.loads((bp_nc / "meta.json").read_text(encoding="utf-8"))
+    m_nc["new_session_id"] = "victim_other"
+    m_nc["copied_to"] = [str(victim_file)]
+    (bp_nc / "meta.json").write_text(json.dumps(m_nc), encoding="utf-8")
+    rb_nc = run_py(MS_SCRIPT, h_k02, "--rollback", bp_nc.name, "--yes", "--force")
+    check("K02/S-A#2：非 clone 备份额外 new_session_id 不被纳入允许删除 ID",
+          rb_nc.returncode != 0 and victim_file.exists(), f"rc={rb_nc.returncode}")
+
+    # clone：篡改 copied_to 指向原始对话正文 → 原始正文完好
+    h_k02b = tmp_root / "k02_clone"
+    dr_cb, ddb_cb = mk_wb(h_k02b, "domestic", UID_A, "s_orig", cwd="C:/proj/orig")
+    # 同库另一账号 UID_B 快照（同版本需要 account-snapshot 的 primary uid 作目标，或 --target-uid 指定）
+    r_cl = run_py(MS_SCRIPT, h_k02b, "--from", "domestic", "--to", "domestic", "--session-id", "s_orig",
+                  "--mode", "copy", "--target-uid", UID_B, "--yes", "--force")
+    bp_cl = last_session_backup(h_k02b, "domestic")
+    if bp_cl:
+        m_cl = json.loads((bp_cl / "meta.json").read_text(encoding="utf-8"))
+        orig_j = dr_cb / "projects" / ms.cwd_to_slug("C:/proj/orig") / "s_orig.jsonl"
+        m_cl["copied_to"] = [str(orig_j)]
+        (bp_cl / "meta.json").write_text(json.dumps(m_cl), encoding="utf-8")
+        rb_cl = run_py(MS_SCRIPT, h_k02b, "--rollback", bp_cl.name, "--yes", "--force")
+        check("K02/S-A#2：clone 篡改 copied_to 指向原始对话正文时原正文完好且非零退出",
+              rb_cl.returncode != 0 and orig_j.exists(), f"rc={rb_cl.returncode} mv_out={r_cl.stdout[-200:]}")
+    else:
+        check("K02：clone 备份已生成", False, r_cl.stdout[-300:] + r_cl.stderr[-300:])
+
+    # ===================== K05：_keep_target 下用量不被旧值覆盖 =====================
+    h_kt = tmp_root / "kt_usage"
+    dr_kt, ddb_kt = mk_wb(h_kt, "domestic", UID_A, "s_kt", cwd="C:/proj/kt", title="源新版本标题")
+    ir_kt, idb_kt = mk_wb(h_kt, "intl", UID_B, "s_kt", cwd="C:/proj/kt", title="目标旧标题")
+    # 目标旧 usage 设为 555，源 usage 为 10 → 覆盖后目标 usage 为 10
+    _ck = sqlite3.connect(str(idb_kt))
+    _ck.execute("UPDATE session_usage SET used = 555 WHERE session_id = 's_kt'")
+    _ck.commit(); _ck.close()
+    r_kt = run_py(MS_SCRIPT, h_kt, "--from", "domestic", "--to", "intl", "--session-id", "s_kt",
+                  "--mode", "copy", "--on-conflict", "overwrite", "--yes", "--force")
+    bp_kt = last_session_backup(h_kt, "intl")
+    used_before_rb = q(idb_kt, "SELECT used FROM session_usage WHERE session_id='s_kt'")[0][0]
+    (bp_kt / "dst_session.json").unlink()  # 触发 _keep_target
+    rb_kt = run_py(MS_SCRIPT, h_kt, "--rollback", bp_kt.name, "--yes", "--force")
+    used_after_rb = q(idb_kt, "SELECT used FROM session_usage WHERE session_id='s_kt'")[0][0]
+    check("K05/S-A#5：_keep_target 下 session_usage 保留迁移后值不被 dst_usage.json 旧值覆盖",
+          r_kt.returncode == 0 and used_before_rb == 10 and used_after_rb == 10 and rb_kt.returncode != 0,
+          f"before={used_before_rb} after={used_after_rb} rc={rb_kt.returncode}")
+
+    # ===================== K08 / S-C#3：缺 session_usage 表兼容与失败清理备份 =====================
+    h_u1 = tmp_root / "no_usage_dst"
+    mk_wb(h_u1, "domestic", UID_A, "s_u1", cwd="C:/proj/u1")
+    i_u1_root, i_u1_db = mk_wb(h_u1, "intl", UID_B, with_usage=False)
+    r_u1 = run_py(MS_SCRIPT, h_u1, "--from", "domestic", "--to", "intl", "--session-id", "s_u1",
+                  "--mode", "copy", "--yes", "--force")
+    check("K08：目标库缺 session_usage 表时跨版本 copy 正常成功且跳过用量",
+          r_u1.returncode == 0 and q(i_u1_db, "SELECT COUNT(*) FROM sessions WHERE id='s_u1'")[0][0] == 1
+          and "没有 session_usage 表" in r_u1.stdout, f"rc={r_u1.returncode} out={r_u1.stdout[-400:]} {r_u1.stderr[-200:]}")
+
+    h_u2 = tmp_root / "no_usage_clone"
+    d_u2_root, d_u2_db = mk_wb(h_u2, "domestic", UID_A, "s_u2", cwd="C:/proj/u2", with_usage=False)
+    r_u2 = run_py(MS_SCRIPT, h_u2, "--from", "domestic", "--to", "domestic", "--session-id", "s_u2",
+                  "--mode", "copy", "--target-uid", UID_B, "--yes", "--force")
+    check("K08：源库缺 session_usage 表时同版本克隆正常成功",
+          r_u2.returncode == 0 and q(d_u2_db, "SELECT COUNT(*) FROM sessions WHERE user_id=?", (UID_B,))[0][0] == 1,
+          f"rc={r_u2.returncode} out={r_u2.stdout[-300:]}")
+
+    # commit 前异常清理未生效备份（不残留假备份目录）：源有 usage 而目标 usage 表结构无法插入（构造无交集列时只跳过，不抛；
+    # 改用触发器在目标 sessions INSERT 时 ABORT 模拟 commit 前 SQL 失败）
+    h_bkf = tmp_root / "bk_cleanup"
+    mk_wb(h_bkf, "domestic", UID_A, "s_bf", cwd="C:/proj/bf")
+    _, i_bk_db = mk_wb(h_bkf, "intl", UID_B)
+    _cbk = sqlite3.connect(str(i_bk_db))
+    _cbk.execute("CREATE TRIGGER trg_fail_ins BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'forced ins fail'); END")
+    _cbk.commit(); _cbk.close()
+    bk_dir_b = h_bkf / ".workbuddy-ai" / "migrate_backups" / "session"
+    before_cnt = len(list(bk_dir_b.iterdir())) if bk_dir_b.exists() else 0
+    r_bf = run_py(MS_SCRIPT, h_bkf, "--from", "domestic", "--to", "intl", "--session-id", "s_bf",
+                  "--mode", "copy", "--yes", "--force")
+    after_dirs = [d for d in bk_dir_b.iterdir() if d.is_dir()] if bk_dir_b.exists() else []
+    check("K08/S-C#3：目标 commit 前 INSERT 失败已回滚并清理本次未生效备份目录（不留假备份）",
+          r_bf.returncode != 0 and len(after_dirs) == before_cnt
+          and "本次备份标签" not in r_bf.stdout and "常见原因：目标版本库结构比源版本新" not in r_bf.stdout,
+          f"rc={r_bf.returncode} before={before_cnt} after={len(after_dirs)}")
+
+    # ===================== K14：缺正文拒绝在 --dry-run 下非零 =====================
+    h_dr = tmp_root / "dry_reject"
+    dr_d, _ = mk_wb(h_dr, "domestic", UID_A, "s_dr", cwd="C:/proj/dr")
+    # 删掉源正文，仅留库行；目标放同 id 正文
+    (dr_d / "projects" / ms.cwd_to_slug("C:/proj/dr") / "s_dr.jsonl").unlink()
+    ir_d, _ = mk_wb(h_dr, "intl", UID_B, "s_dr", cwd="C:/proj/dr")
+    r_dr = run_py(MS_SCRIPT, h_dr, "--from", "domestic", "--to", "intl", "--session-id", "s_dr",
+                  "--mode", "copy", "--dry-run", "--yes", "--force")
+    check("K14/S-B#4：缺正文覆盖拒绝在 --dry-run 下也返回非零（预检不通过）",
+          r_dr.returncode != 0 and "预检未通过" in r_dr.stdout, f"rc={r_dr.returncode} out={r_dr.stdout[-300:]}")
+
+    # ===================== K06 / K07 / K17：repair_spaces =====================
+    # K06：空 SQLite 库（0 表）报错非零；有 sessions 含 space_id 无 spaces 表正常跳过退 0
+    h_r0 = tmp_root / "rep_empty_db"
+    (h_r0 / ".workbuddy").mkdir(parents=True)
+    sqlite3.connect(str(h_r0 / ".workbuddy" / "workbuddy.db")).close()
+    r_r0 = run_py(MS_SCRIPT, h_r0, "--repair-spaces", "domestic", "--yes", "--force")
+    check("K06/S-A#6：repair-spaces 对空 SQLite 库（缺 sessions 表）报错非零而非旧版跳过",
+          r_r0.returncode != 0 and "缺少 sessions 表" in r_r0.stdout and "没有需要修复的对话" not in r_r0.stdout,
+          f"rc={r_r0.returncode} out={r_r0.stdout[-300:]}")
+
+    h_r1 = tmp_root / "rep_no_spaces"
+    mk_wb(h_r1, "domestic", UID_A, with_spaces=False, sid="s_1")
+    r_r1 = run_py(MS_SCRIPT, h_r1, "--repair-spaces", "--yes", "--force")
+    check("K06：sessions 存在（含 space_id）但无 spaces 表属正常旧版跳过，默认 both 退 0",
+          r_r1.returncode == 0 and "没有 spaces 表" in r_r1.stdout, f"rc={r_r1.returncode}")
+
+    # K07：repair_spaces 跨账号可信来源判定
+    h_r7 = tmp_root / "rep_k07"
+    d7_root, d7_db = mk_wb(h_r7, "domestic", UID_B, with_spaces=True)
+    i7_root, i7_db = mk_wb(h_r7, "intl", UID_C, with_spaces=True)
+    _c7 = sqlite3.connect(str(d7_db))
+    _c7.execute("INSERT INTO sessions (id,cwd,user_id,title,space_id) VALUES ('k7_ok','C:/proj/trusted',?,'t1','sp-trusted')", (UID_B,))
+    _c7.execute("INSERT INTO sessions (id,cwd,user_id,title,space_id) VALUES ('k7_bad','C:/proj/mine',?,'t2','sp-unrel')", (UID_B,))
+    _c7.commit(); _c7.close()
+    _ci7 = sqlite3.connect(str(i7_db))
+    _ci7.execute("INSERT INTO spaces (id,user_id,name,primary_folder_path,deleted_at) VALUES ('sp-trusted',?,'可信源组','C:/proj/trusted',-1)", (UID_A,))
+    _ci7.execute("INSERT INTO spaces (id,user_id,name,primary_folder_path,deleted_at) VALUES ('sp-unrel',?,'第三方敏感组','D:/secret/other',-1)", (UID_C,))
+    _ci7.commit(); _ci7.close()
+    r_k7 = run_py(MS_SCRIPT, h_r7, "--repair-spaces", "domestic", "--yes", "--force")
+    k7_sp = q(d7_db, "SELECT id, name, user_id FROM spaces WHERE name IN ('可信源组', '第三方敏感组')")
+    k7_sess = dict((r[0], r[1]) for r in q(d7_db, "SELECT id, space_id FROM sessions WHERE id IN ('k7_ok','k7_bad')"))
+    k7_ok_sp = q(d7_db, "SELECT id, user_id FROM spaces WHERE id = ?", (k7_sess.get("k7_ok"),)) if k7_sess.get("k7_ok") else []
+    check("K07/S-A#7：repair 可信跨账号源组（路径相关）复制还原，无关第三方组（路径不相关）不复制名称与目录",
+          r_k7.returncode == 0 and len(k7_sp) == 1 and k7_sp[0][1] == "可信源组" and k7_sp[0][2] == UID_B
+          and k7_sess.get("k7_bad") is None and bool(k7_ok_sp),
+          f"rc={r_k7.returncode} sp={k7_sp} sess={k7_sess}")
+
+    # K17：首次 _write_meta 抛 OSError 不逃逸、记 had_error、继续处理后续版本
+    h_k17 = tmp_root / "rep_meta_oserr"
+    mk_wb(h_k17, "domestic", UID_A, "s_e1", cwd="C:/proj/e1",
+          extra_sql="INSERT INTO sessions (id,cwd,user_id,space_id) VALUES ('bad_e1','C:/p', '" + UID_A + "', 'ghost_e');")
+    mk_wb(h_k17, "intl", UID_B)
+    drv17 = tmp_root / "drv_k17.py"
+    drv17.write_text(f"""
+import os, sys, json
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k17}"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_session as ms
+orig = ms._write_meta
+def fake(p, meta):
+    if isinstance(meta, dict) and meta.get("kind") == "repair_spaces":
+        raise OSError("injected initial meta write fail")
+    return orig(p, meta)
+ms._write_meta = fake
+ret = ms.repair_spaces("both", assume_yes=True, dry_run=False)
+print("RESULT_K17 ret=", ret, "cancelled=", ms._STATE["cancelled"])
+""", encoding="utf-8")
+    r_k17 = run_py(drv17, h_k17)
+    drv17.unlink(missing_ok=True)
+    check("K17/S-C#5(a)：首次写 meta OSError 被捕获记 had_error 并返回 False（不异常逃逸中断汇总）",
+          r_k17.returncode == 0 and "RESULT_K17 ret= False" in r_k17.stdout,
+          f"rc={r_k17.returncode} out={r_k17.stdout[-300:]} err={r_k17.stderr[-200:]}")
+
+    # ===================== K03：_rollback_repair 保护快照不覆盖与中断不丢 WAL =====================
+    h_k3 = tmp_root / "rb_rep_k3"
+    _, db_k3 = mk_wb(h_k3, "domestic", UID_A, "s_k3", cwd="C:/proj/k3",
+                     extra_sql=f"INSERT INTO spaces (id,user_id,name,deleted_at) VALUES ('sp_bad_k3','{UID_A}','g',-1); UPDATE sessions SET space_id='ghost_k3' WHERE id='s_k3';")
+    r_rep3 = run_py(MS_SCRIPT, h_k3, "--repair-spaces", "domestic", "--yes", "--force")
+    check("K03 前置：repair-spaces 成功生成可回滚快照", r_rep3.returncode == 0, r_rep3.stdout[-300:])
+    rdir3 = h_k3 / ".workbuddy" / "migrate_backups" / "repair_spaces"
+    rb_dirs = [d for d in rdir3.iterdir() if d.is_dir()]
+    rb_tag3 = rb_dirs[0].name if rb_dirs else "missing"
+    # 第一次回滚 + 再改一次再回滚：保护快照不覆盖、不报错
+    rr1 = run_py(MS_SCRIPT, h_k3, "--rollback", rb_tag3, "--yes", "--force")
+    rr2 = run_py(MS_SCRIPT, h_k3, "--rollback", rb_tag3, "--yes", "--force")
+    pre_snaps = sorted(rb_dirs[0].glob("prefull_rollback*.db")) if rb_dirs else []
+    check("K03/S-A#3：重复修复回滚成功且历史保护快照不被删除或覆盖（prefull 文件递增保留）",
+          rr1.returncode == 0 and rr2.returncode == 0 and len(pre_snaps) >= 2,
+          f"rc1={rr1.returncode} rc2={rr2.returncode} pre_snaps={[p.name for p in pre_snaps]} out2={rr2.stdout[-300:]}")
+
+    # 强杀窗口验证：WAL 中有未落盘已提交行，在 checkpoint 后、replace 前用 os._exit(77) 硬杀进程 → 正式库数据仍完整
+    h_k3k = tmp_root / "rb_rep_kill"
+    k3k_root, k3k_db = mk_wb(h_k3k, "domestic", UID_A)
+    snap_dir = h_k3k / "repair_bp_sim"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    ms.snapshot_db(k3k_db, snap_dir / "snapshot.db")
+    (snap_dir / "meta.json").write_text(json.dumps({"kind": "repair_spaces", "edition": "domestic"}), encoding="utf-8")
+    drv_seed = tmp_root / "drv_seed_wal.py"
+    drv_seed.write_text(f"""
+import os, sqlite3
+db = r"{k3k_db}"
+c = sqlite3.connect(db, isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("INSERT INTO sessions (id, user_id) VALUES ('in_wal_uncommitted_ckpt', 'u')")
+# 强杀写入子进程：不触发 sqlite close 自动 checkpoint，留下非空 -wal 且无句柄占用（模拟崩溃现场）
+os._exit(0)
+""", encoding="utf-8")
+    r_seed = run_py(drv_seed, h_k3k)
+    drv_seed.unlink(missing_ok=True)
+    assert Path(str(k3k_db) + "-wal").exists() and Path(str(k3k_db) + "-wal").stat().st_size > 0, "前置应留下非空 WAL"
+
+    drv_kill = tmp_root / "drv_kill.py"
+    drv_kill.write_text(f"""
+import os, sys
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k3k}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_session as ms
+assert str(ms.resolve_edition("domestic").db).startswith(r"{h_k3k}")
+# 在 checkpoint 完成、边车已移走后，于 os.replace 调用点模拟断电/强杀（os._exit 不走任何 except/finally）
+def fake_replace(a, b):
+    # 顺便断言正式库 -wal 已被移走（证明中断点确实位于「边车已移走、replace 未执行」窗口内）
+    assert not ms.Path(str(ms.resolve_edition("domestic").db) + "-wal").exists(), "应已移走边车"
+    os._exit(77)
+os.replace = fake_replace
+_rb_ret = ms._rollback_repair(ms.Path(r"{snap_dir}"), {{"edition": "domestic"}}, assume_yes=True)
+print("RB_RET=", _rb_ret, flush=True)
+""", encoding="utf-8")
+    r_kill = run_py(drv_kill, h_k3k)
+    drv_kill.unlink(missing_ok=True)
+    survived = q(k3k_db, "SELECT COUNT(*) FROM sessions WHERE id='in_wal_uncommitted_ckpt'")[0][0]
+    check("K03/S-A#3：热 WAL 下在边车已移走、replace 前模拟强杀（os._exit 硬退）后正式库已提交数据零丢失",
+          r_seed.returncode == 0 and r_kill.returncode == 77 and survived == 1,
+          f"rc_seed={r_seed.returncode} rc={r_kill.returncode} survived={survived} out={r_kill.stdout[-300:]} err={r_kill.stderr[-200:]}")
+
+    # ===================== K04：任务目录链接 / junction 防护 =====================
+    h_k4 = tmp_root / "task_links"
+    troot = h_k4 / "tasks"
+    (troot / "other_sess").mkdir(parents=True)
+    (troot / "other_sess" / "keep.json").write_text("{}", encoding="utf-8")
+    link_p = troot / "cur_sess"
+    made_link = False
+    try:
+        os.symlink(str(troot / "other_sess"), str(link_p), target_is_directory=True)
+        made_link = True
+    except OSError:
+        mkj = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_p), str(troot / "other_sess")],
+                             capture_output=True)
+        made_link = link_p.exists() and mkj.returncode == 0
+    if made_link:
+        tp_err = False
+        try:
+            ms._safe_task_path(troot, "cur_sess")
+        except RuntimeError:
+            tp_err = True
+        check("K04/S-A#4：_safe_task_path 拒绝指向其他会话目录的符号链接/目录联接", tp_err)
+        from unittest.mock import patch
+        for mod in (ms, mp):
+            with patch("os.unlink", side_effect=PermissionError), patch("os.rmdir", side_effect=PermissionError), patch("os.chmod") as chmod:
+                failed_remove = not mod.remove_path(link_p)
+                mod._ensure_writable(troot / "cur_sess")
+                check(f"{mod.__name__}：链接删除失败不改目标权限", failed_remove and not chmod.called)
+        # remove_path 纵深防御：只删链接本身，不删被链接目录里的文件
+        ms.remove_path(link_p, quiet=True)
+        check("K04：remove_path 清理链接时只移除链接本身，被指向目录内容完好",
+              (troot / "other_sess" / "keep.json").exists())
+    else:
+        check("K04：环境支持创建 symlink/junction 测试链接", False, "mklink 与 symlink 均失败")
+
+    # restore_tasks 对链接目录拒绝写入（子进程 CLI）
+    rt_wb = tmp_root / "rt_wb"
+    (rt_wb / "sessions").mkdir(parents=True)
+    (rt_wb / "sessions" / "cur.json").write_text(json.dumps(
+        {"kind": "interactive", "sessionId": "cur_rt_sid"}), encoding="utf-8")
+    (rt_wb / "tasks" / "hist_s").mkdir(parents=True)
+    (rt_wb / "tasks" / "hist_s" / "1.json").write_text(json.dumps(
+        {"id": "1", "subject": "历史任务A", "status": "pending"}), encoding="utf-8")
+    victim_ext = tmp_root / "victim_outside_tasks"
+    victim_ext.mkdir()
+    (victim_ext / "keep.txt").write_text("keep", encoding="utf-8")
+    rt_link = rt_wb / "tasks" / "cur_rt_sid"
+    try:
+        os.symlink(str(victim_ext), str(rt_link), target_is_directory=True)
+    except OSError:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(rt_link), str(victim_ext)], capture_output=True)
+    r_rt = run_py(MIG_SCRIPT, tmp_root, "--dir", str(rt_wb), "--restore-tasks",
+                  "--session", "hist_s", "--yes", "--force")
+    check("K04/S-A#4：migrate.py restore_tasks 检测到目标任务目录为链接时拒绝写入外部目录",
+          r_rt.returncode != 0 and [p.name for p in victim_ext.iterdir()] == ["keep.txt"],
+          f"rc={r_rt.returncode} out={r_rt.stdout[-300:]} files={list(victim_ext.iterdir())}")
+    # 清理测试链接避免后续 rmtree 困扰
+    try:
+        if rt_link.exists():
+            os.rmdir(str(rt_link)) if not os.path.islink(str(rt_link)) else os.unlink(str(rt_link))
+    except OSError:
+        pass
+
+    # ===================== K11（S-A#11）：5 项报告声明全部固化进正式测试 =====================
+    # K11-① migrate_memory 注入失败后的提交状态文案
+    h_k11a = tmp_root / "k11_mem_fail"
+    w1 = h_k11a / ".workbuddy"
+    mk_wb(h_k11a, "domestic", UID_A, "k11s1", cwd="C:/k11")
+    # 用 m._set_workbuddy_dir 绑定临时库后跑 migrate()
+    drv_mem = tmp_root / "drv_k11_mem.py"
+    drv_mem.write_text(f"""
+import sys, os, io, contextlib, sqlite3
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k11a}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate as m
+m._set_workbuddy_dir(r"{w1}")
+m.BACKUP_DIR = m.WORKBUDDY_DIR / "migrate_backups"
+assert str(m.DB_PATH).startswith(r"{h_k11a}")
+m.migrate_memory = lambda *a, **k: (_ for _ in ()).throw(OSError("simulated memory ENOSPC"))
+buf = io.StringIO()
+escaped = None
+try:
+    with contextlib.redirect_stdout(buf):
+        m.migrate(r"{UID_A}", target_uid=r"{UID_B}", skip_confirm=True)
+except Exception as e:
+    escaped = type(e).__name__
+except SystemExit as e:
+    escaped = f"SystemExit({{e.code}})"
+out = buf.getvalue()
+c = sqlite3.connect(r"{w1 / 'workbuddy.db'}")
+uid_now = c.execute("SELECT user_id FROM sessions WHERE id='k11s1'").fetchone()[0]
+c.close()
+all_ok = (escaped is not None and ("会话与分组的修改已在同一事务中回滚" not in out)
+          and ("会话与分组迁移已提交生效" in out)
+          and ("migrate.py --rollback " in out and "--rollback <" not in out)
+          and uid_now == r"{UID_B}")
+print("K11_1 ALL_OK=", all_ok)
+""", encoding="utf-8")
+    rk1 = run_py(drv_mem, h_k11a)
+    drv_mem.unlink(missing_ok=True)
+    check("K11-① 固化：migrate_memory 注入失败明确提示已提交未回滚与真实 tag（DB 确已提交）",
+          rk1.returncode == 0 and "K11_1 ALL_OK= True" in rk1.stdout,
+          f"out={rk1.stdout[-200:]} err={rk1.stderr[-200:]}")
+
+    # K11-② repair_spaces 提交后写 changes.json ENOSPC 不逃逸、如实提示已提交与 tag
+    h_k11b = tmp_root / "k11_chg_fail"
+    dkb_root, dkb_db = mk_wb(h_k11b, "domestic", UID_A, with_spaces=True)
+    _ckb = sqlite3.connect(str(dkb_db))
+    _ckb.execute("INSERT INTO sessions (id,cwd,user_id,space_id) VALUES ('kbad1','C:/k11b',?,'ghost_sp')", (UID_A,))
+    _ckb.commit(); _ckb.close()
+    drv_chg = tmp_root / "drv_k11_chg.py"
+    drv_chg.write_text(f"""
+import os, sys, io, contextlib, json
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k11b}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_session as ms
+orig_aw = ms._atomic_write_text
+def fake_aw(path, content, *a, **k):
+    if ms.Path(str(path)).name == "changes.json":
+        raise OSError("ENOSPC simulated")
+    return orig_aw(path, content, *a, **k)
+ms._atomic_write_text = fake_aw
+buf = io.StringIO()
+escaped = None
+ret = None
+try:
+    with contextlib.redirect_stdout(buf):
+        ret = ms.repair_spaces("domestic", assume_yes=True, dry_run=False)
+except Exception as e:
+    escaped = repr(e)
+out = buf.getvalue()
+all_ok2 = (escaped is None and ret is False and ("已提交生效" in out and "修改并未回滚" in out)
+           and ("未提交事务已回滚" not in out) and ("--rollback " in out))
+print("K11_2 ALL_OK=", all_ok2)
+""", encoding="utf-8")
+    rk2 = run_py(drv_chg, h_k11b)
+    drv_chg.unlink(missing_ok=True)
+    check("K11-② 固化：changes.json 写失败不逃逸、不谎报已回滚、给出已提交说明与真实回滚 tag",
+          rk2.returncode == 0 and "K11_2 ALL_OK= True" in rk2.stdout, f"out={rk2.stdout[-250:]}")
+
+    # K11-③ 整账号 migrate_sessions_and_spaces 分组写入失败联合事务回滚
+    h_k11c = tmp_root / "k11_tx"
+    w3 = h_k11c / ".workbuddy"
+    mk_wb(h_k11c, "domestic", UID_A, "txs1", cwd="C:/k11c",
+          extra_sql=f"INSERT INTO spaces (id,user_id,name,deleted_at) VALUES ('txsp1','{UID_A}','gx',-1);")
+    drv_tx = tmp_root / "drv_k11_tx.py"
+    drv_tx.write_text(f"""
+import sys, os, sqlite3, io, contextlib
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k11c}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate as m
+m._set_workbuddy_dir(r"{w3}")
+m.BACKUP_DIR = m.WORKBUDDY_DIR / "migrate_backups"
+assert str(m.DB_PATH).startswith(r"{h_k11c}")
+c = sqlite3.connect(r"{w3 / 'workbuddy.db'}")
+c.execute("CREATE TRIGGER trg_sp_abort BEFORE UPDATE ON spaces BEGIN SELECT RAISE(ABORT, 'block space update'); END")
+c.commit(); c.close()
+buf = io.StringIO()
+raised = False
+with contextlib.redirect_stdout(buf):
+    try:
+        m.migrate(r"{UID_A}", target_uid=r"{UID_B}", skip_confirm=True)
+    except Exception:
+        raised = True
+    except SystemExit:
+        raised = True
+c = sqlite3.connect(r"{w3 / 'workbuddy.db'}")
+s_uid = c.execute("SELECT user_id FROM sessions WHERE id='txs1'").fetchone()[0]
+sp_uid = c.execute("SELECT user_id FROM spaces WHERE id='txsp1'").fetchone()[0]
+c.close()
+print("K11_3 ALL_OK=", (raised and s_uid == r"{UID_A}" and sp_uid == r"{UID_A}" and ("已在同一事务中回滚" in buf.getvalue())))
+""", encoding="utf-8")
+    rk3 = run_py(drv_tx, h_k11c)
+    drv_tx.unlink(missing_ok=True)
+    check("K11-③ 固化：分组写入失败触发器下整账号 Session+分组同事务回滚（两者均保持源账号）",
+          rk3.returncode == 0 and "K11_3 ALL_OK= True" in rk3.stdout,
+          f"out={rk3.stdout[-200:]} err={rk3.stderr[-200:]}")
+
+    # K11-④ 同名空分组合并 CLI 退 0、备份保留、--rollback 真实还原源组与文件夹
+    h_k11d = tmp_root / "k11_empty_merge"
+    w4 = h_k11d / ".workbuddy"
+    mk_wb(h_k11d, "domestic", UID_B, "tkeep1", cwd="C:/k11d",
+          extra_sql=(
+              "INSERT INTO spaces (id,user_id,name,primary_folder_path,deleted_at,last_activity_at) VALUES "
+              f"('sp_empty_src','{UID_A}','same_grp','C:/k11d',-1,20), ('sp_same_dst','{UID_B}','same_grp','C:/k11d',-1,10);"
+              "INSERT INTO space_folders (space_id,path) VALUES ('sp_empty_src','C:/k11d/subX'), ('sp_same_dst','C:/k11d');"
+          ))
+    m_cli = run_py(MIG_SCRIPT, h_k11d, "--source", UID_A, "--target", UID_B,
+                   "--dir", str(w4), "--yes", "--force")
+    # 找备份标签（migrate.py 备份在 w4/migrate_backups 下）
+    m_bks = sorted([d.name for d in (w4 / "migrate_backups").iterdir()
+                    if d.is_dir() and (d / "meta.json").exists()]) if (w4 / "migrate_backups").exists() else []
+    m_tag = m_bks[-1] if m_bks else ""
+    # 确认源空分组已被合并软删后再回滚
+    sp_merged = q(w4 / "workbuddy.db", "SELECT deleted_at FROM spaces WHERE id='sp_empty_src'")
+    rb_m = run_py(MIG_SCRIPT, h_k11d, "--rollback", m_tag, "--dir", str(w4), "--yes", "--force") if m_tag else None
+    sp_after = q(w4 / "workbuddy.db", "SELECT deleted_at FROM spaces WHERE id='sp_empty_src'")
+    folders_after = q(w4 / "workbuddy.db", "SELECT COUNT(*) FROM space_folders WHERE space_id='sp_empty_src'")
+    check("K11-④ 固化：同名空分组合并迁移退 0 且保留备份，--rollback 真实还原源空分组存活与文件夹",
+          m_cli.returncode == 0 and bool(m_tag) and sp_merged and sp_merged[0][0] not in (-1, None)
+          and rb_m is not None and rb_m.returncode == 0
+          and sp_after and sp_after[0][0] == -1 and folders_after[0][0] == 1,
+          f"mig_rc={m_cli.returncode} tag={m_tag} merged={sp_merged} rb_rc={rb_m.returncode if rb_m else None} out={rb_m.stdout[-300:] if rb_m else ''}")
+
+    # ===================== K09 + S-B#3：整账号提交后验证失败非零退出 =====================
+    h_k9 = tmp_root / "k09_postverify"
+    w9 = h_k9 / ".workbuddy"
+    mk_wb(h_k9, "domestic", UID_A, "s_k9", cwd="C:/k9")
+    drv_v9 = tmp_root / "drv_k9.py"
+    drv_v9.write_text(f"""
+import sys, os, io, contextlib
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k9}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate as m
+m._set_workbuddy_dir(r"{w9}")
+m.BACKUP_DIR = m.WORKBUDDY_DIR / "migrate_backups"
+m._verify_spaces_after_commit = lambda *a, **k: False  # 模拟提交后只读验证未通过
+m.migrate(r"{UID_A}", target_uid=r"{UID_B}", skip_confirm=True)
+""", encoding="utf-8")
+    rk9 = run_py(drv_v9, h_k9)
+    drv_v9.unlink(missing_ok=True)
+    check("K09/S-A#9+S-B#3：提交后验证失败时整账号迁移非零退出并明确提示已提交及回滚命令",
+          rk9.returncode == 1 and "提交后验证未完全通过" in rk9.stdout and "--rollback " in rk9.stdout,
+          f"rc={rk9.returncode} out={rk9.stdout[-350:]}")
+
+    # K09 内部：_verify_spaces_after_commit 在 left=-1 时也返回 False 并打印警告
+    # 直接让 DB_PATH 指向一个空目录使 ro 打不开触发 -1 分支
+    _old_db_path = mig.DB_PATH
+    try:
+        mig.DB_PATH = tmp_root / "nonexist_dir_999" / "workbuddy.db"
+        with contextlib.redirect_stdout(io.StringIO()) as _b9:
+            _v9 = mig._verify_spaces_after_commit(UID_A, UID_B, True)
+        check("K09/S-B#3：_verify_spaces_after_commit 只读复核失败(-1)打印明确警告并返回 False",
+              _v9 is False and "事后复核" in _b9.getvalue(), repr(_b9.getvalue()))
+    finally:
+        mig.DB_PATH = _old_db_path
+
+    # ===================== K12：回填 SAVEPOINT 后写 meta 失败不清 NULL =====================
+    h_k12 = tmp_root / "k12_backfill"
+    # 源 sessions 无 space_id 列；目标有 space_id 列且目标原行 space_id='sp_del'（软删分组，会触发改挂）
+    d12_root = h_k12 / ".workbuddy"
+    (d12_root / "storage" / "skeleton").mkdir(parents=True)
+    (d12_root / "storage" / "skeleton" / "account-snapshot.json").write_text(json.dumps({"primary": {"uid": UID_A}}), encoding="utf-8")
+    c12s = sqlite3.connect(str(d12_root / "workbuddy.db"))
+    c12s.executescript(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT, last_activity_at INTEGER, created_at INTEGER, updated_at INTEGER);"
+        "CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER);"
+        f"INSERT INTO sessions VALUES ('s_k12','C:/k12','{UID_A}','t',100,1,1);")
+    c12s.commit(); c12s.close()
+    (d12_root / "projects" / ms.cwd_to_slug("C:/k12")).mkdir(parents=True)
+    (d12_root / "projects" / ms.cwd_to_slug("C:/k12") / "s_k12.jsonl").write_text('{"body":"k12"}\n', encoding="utf-8")
+
+    i12_root = h_k12 / ".workbuddy-ai"
+    (i12_root / "storage" / "skeleton").mkdir(parents=True)
+    (i12_root / "storage" / "skeleton" / "account-snapshot.json").write_text(json.dumps({"primary": {"uid": UID_B}}), encoding="utf-8")
+    c12d = sqlite3.connect(str(i12_root / "workbuddy.db"))
+    c12d.executescript(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT, last_activity_at INTEGER, created_at INTEGER, updated_at INTEGER, space_id TEXT);"
+        "CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER);"
+        "CREATE TABLE workspaces (path TEXT, last_opened_at INTEGER);"
+        "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, deleted_at INTEGER DEFAULT -1);"
+        "CREATE TABLE space_folders (space_id TEXT, path TEXT);"
+        f"INSERT INTO sessions (id,cwd,user_id,title,space_id) VALUES ('s_k12','C:/k12','{UID_B}','old','sp_del');"
+        "INSERT INTO spaces (id,user_id,name,deleted_at) VALUES ('sp_del','" + UID_B + "','已删组',999999);")
+    c12d.commit(); c12d.close()
+
+    drv_k12 = tmp_root / "drv_k12.py"
+    drv_k12.write_text(f"""
+import os, sys, sqlite3, io, contextlib
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{h_k12}"
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_session as ms
+# 注入「首次写 meta（回填重映射写的那次）抛 OSError」
+state = {{"fired": False}}
+orig_wm = ms._write_meta
+def fail_once(p, meta):
+    if not state["fired"] and isinstance(meta, dict) and "space_remap" in meta:
+        state["fired"] = True
+        print("K12 fired meta OSError after space_remap")
+        raise OSError("injected meta write failure after RELEASE")
+    return orig_wm(p, meta)
+ms._write_meta = fail_once
+sys.argv = ["migrate_session.py", "--from", "domestic", "--to", "intl", "--session-id", "s_k12",
+            "--mode", "copy", "--on-conflict", "overwrite", "--yes", "--force"]
+try:
+    ms.main()
+except SystemExit as e:
+    print("K12 exited rc=", e.code)
+except Exception as e:
+    print("K12 raised=", type(e).__name__)
+c = sqlite3.connect(r"{i12_root / 'workbuddy.db'}")
+row = c.execute("SELECT space_id, title FROM sessions WHERE id='s_k12'").fetchone()
+c.close()
+print("K12 db_row=", row)
+""", encoding="utf-8")
+    rk12 = run_py(drv_k12, h_k12)
+    drv_k12.unlink(missing_ok=True)
+    # 未提交事务必须整体回滚：库中仍是原目标行（title='old', space_id='sp_del'），绝不存在「新标题行提交且 space_id=NULL」
+    check("K12/S-B#1：回填改挂后写 meta 失败不会把分组清 NULL 提交（整笔 INSERT 回滚保留原目标行）",
+          "('sp_del', 'old')" in rk12.stdout, f"out={rk12.stdout[-350:]}")
+
+    # ===================== K15：_scan_edition 原目录（含 -shm）零写入 =====================
+    h_scan = tmp_root / "scan_shm"
+    h_scan.mkdir()
+    sdb = h_scan / "workbuddy.db"
+    _sc1 = sqlite3.connect(str(sdb))
+    _sc1.execute("PRAGMA journal_mode=WAL")
+    _sc1.execute("CREATE TABLE sessions (id TEXT, user_id TEXT)")
+    _sc1.commit()
+    _sc1.execute("PRAGMA wal_autocheckpoint=0")
+    _sc1.execute(f"INSERT INTO sessions VALUES ('scan1', '{UID_A}'), ('scan2', '{UID_B}')")
+    _sc1.commit()
+    # 确保 -shm 已生成
+    _sc1.execute("SELECT COUNT(*) FROM sessions").fetchall()
+    def _dir_finger(d):
+        out = {}
+        for f in sorted(Path(d).iterdir()):
+            if f.is_file():
+                st = f.stat()
+                out[f.name] = (hashlib.sha256(f.read_bytes()).hexdigest(), st.st_mtime_ns, st.st_size)
+        return out
+    fp_before = _dir_finger(h_scan)
+    _scan_res = mig._scan_edition(h_scan)
+    fp_after = _dir_finger(h_scan)
+    _sc1.close()
+    check("K15/S-C#2：_scan_edition 非空 WAL 且 -shm 存在时统计正确且原目录所有文件（含 -shm）哈希/mtime 不变",
+          _scan_res == (2, 2) and fp_before == fp_after,
+          f"res={_scan_res} changed={[k for k in fp_after if fp_before.get(k) != fp_after.get(k)]} added={set(fp_after)-set(fp_before)}")
+
+    # ===================== K18：测试结构性 home 防呆（忘设 env 也拒绝真实目录） =====================
+    drv_guard = tmp_root / "drv_guard.py"
+    drv_guard.write_text(f"""
+import os, sys
+os.environ["WORKBUDDY_MIGRATE_TEST_GUARD"] = "1"
+os.environ.pop("WORKBUDDY_MIGRATE_HOME", None)  # 故意不设 home，模拟未来忘记设 env 的新增测试
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate_project as mp
+from pathlib import Path
+from types import SimpleNamespace
+res = []
+try:
+    import migrate
+    res.append("UNSAFE")
+except RuntimeError:
+    res.append("BLOCKED")
+os.environ["WORKBUDDY_MIGRATE_HOME"] = r"{tmp_root}"
+import migrate_session as ms, migrate as mig
+os.environ.pop("WORKBUDDY_MIGRATE_HOME")
+for fn in (
+    lambda: ms.resolve_edition("domestic"),
+    lambda: mig._set_workbuddy_dir(Path.home() / ".workbuddy"),
+    lambda: mp.resolve_edition("intl"),
+    lambda: mp._edition_from_args(SimpleNamespace(dir="~/.workbuddy")),
+):
+    try:
+        fn()
+        res.append("UNSAFE")
+    except RuntimeError:
+        res.append("BLOCKED")
+print("GUARD_RESULTS=", res)
+""", encoding="utf-8")
+    rg = run_py(drv_guard, tmp_root)  # run_py 会设 WORKBUDDY_MIGRATE_HOME，但脚本内 pop 掉测试真忘设的情况
+    drv_guard.unlink(missing_ok=True)
+    check("K18/S-D#1：guard 开启且忘设 home 时三脚本底层解析一律抛错拒绝真实目录（结构性防呆）",
+          rg.returncode == 0 and "['BLOCKED', 'BLOCKED', 'BLOCKED', 'BLOCKED', 'BLOCKED']" in rg.stdout,
+          f"out={rg.stdout[-200:]} err={rg.stderr[-200:]}")
+
+    # ===================== K22：format_version bool 绕过、F-54 CLI 检测失败分支、codebuddy 检出、F-55 =====================
+    # format_version "2" 与 True 均拒绝（隔离子进程或直接调 mp 的包读取函数）
+    import tarfile
+    for bad_ver, label in (("2", "字符串 '2'"), (True, "布尔 True")):
+        pkg_p = tmp_root / f"badver_{label[-2:]}.wbproj"
+        with tarfile.open(str(pkg_p), "w:gz") as tf:
+            for nm, obj in (("manifest.json", {"format": mp.PKG_FORMAT, "format_version": bad_ver}),
+                            ("sessions.json", []), ("usage.json", [])):
+                b = json.dumps(obj).encode("utf-8")
+                ti = tarfile.TarInfo(nm); ti.size = len(b)
+                tf.addfile(ti, __import__("io").BytesIO(b))
+        mp_home = tmp_root / ("mph_" + label[-1:])
+        mk_wb(mp_home, "domestic", UID_B)
+        r_bv = run_py(MP_SCRIPT, mp_home, "import", str(pkg_p), "--cwd", str(tmp_root), "--dry-run", "--yes", "--force")
+        check(f"K22：format_version 为{label}时拒绝导入（不被绕过）",
+              r_bv.returncode != 0 and "format_version" in (r_bv.stdout + r_bv.stderr),
+              f"rc={r_bv.returncode}")
+
+    # 真实 find_running_clients 能从 tasklist CSV 检出 CodeBuddy.exe（mock subprocess.run）
+    _orig_srun = mig.subprocess.run
+    try:
+        class _FakeProc:
+            returncode = 0
+            stderr = ""
+            stdout = '"CodeBuddy.exe","43210","Console","1","50,000 K"\n'
+            args = ["tasklist", "/FO"]
+        mig.subprocess.run = lambda *a, **k: _FakeProc()
+        _orig_ps_sys = mig.platform.system
+        mig.platform.system = lambda: "Windows"
+        _fc = mig.find_running_clients()
+        mig.platform.system = _orig_ps_sys
+    finally:
+        mig.subprocess.run = _orig_srun
+    check("K22 核实：PROC_KEYWORDS 已含 codebuddy，find_running_clients 能检出 CodeBuddy.exe",
+          _fc[1] is True and any("CodeBuddy" in x for x in _fc[0]), str(_fc))
+
+    # F-54：进程检测失败 + --assume-clients-closed 的 CLI 级测试（子进程 driver 调 m.main()）
+    for case_label, fake_fr, extra_args, expect_rc in [
+        ("检测失败无确认参数被拦（exit 2）", ([], False), [], 2),
+        ("检测失败带 --assume-clients-closed 放行（不 exit 2）", ([], False), ["--assume-clients-closed"], None),
+        ("真检测到 CodeBuddy 进程时 --assume-clients-closed 仍拦截（exit 2）", (["CodeBuddy.exe"], True), ["--assume-clients-closed"], 2),
+    ]:
+        h_f54 = tmp_root / ("f54_" + str(abs(hash(case_label))))
+        w54 = h_f54 / ".workbuddy"
+        mk_wb(h_f54, "domestic", UID_A, "f54s1", cwd="C:/f54")
+        code54 = f"""
+import sys, os
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate as m
+m.find_running_clients = lambda: {fake_fr!r}
+sys.argv = ["migrate.py", "--dir", r"{w54}", "--source", r"{UID_A}", "--target", r"{UID_B}",
+            "--yes", "--force"] if False else ["migrate.py", "--dir", r"{w54}", "--source", r"{UID_A}", "--target", r"{UID_B}"] + {extra_args!r}
+# 注意 --force 会连「真检测到客户端」也跳过，故基线不带 --force，只按用例加参数；源无其它数据会因退出码 3/非 2 结束，不影响守卫判定
+try:
+    m.main()
+except SystemExit as e:
+    print("EXIT_CODE=", e.code)
+"""
+        # 为保证「不带 --force」时正常放行用例能走完（无数据返回 3 也代表通过了守卫），期望退出码逻辑：
+        # 拒绝守卫时固定为 2；放行时退出码不应为 2（可能为 0 或 3）
+        drv54 = tmp_root / f"drv_f54_{abs(hash(case_label))}.py"
+        drv54.write_text(code54, encoding="utf-8")
+        r54 = run_py(drv54, h_f54)
+        drv54.unlink(missing_ok=True)
+        ec_lines = [l for l in r54.stdout.splitlines() if l.startswith("EXIT_CODE=")]
+        ec_val = ec_lines[-1].split("=")[1].strip() if ec_lines else f"RC({r54.returncode})"
+        ok54 = (ec_val == "2") if expect_rc == 2 else (ec_val != "2")
+        check(f"K22 F-54 CLI：{case_label}", ok54, f"out={r54.stdout[-300:]} err={r54.stderr[-200:]}")
+
+    # F-55：进程内调用 migrate() 源无数据返回 3 而不是抛 SystemExit(3)
+    drv55 = tmp_root / "drv_f55.py"
+    drv55.write_text(f"""
+import sys, os, sqlite3
+sys.path.insert(0, r"{SCRIPTS}")
+import migrate as m
+wb55 = r"{tmp_root / 'f55_wb' / '.workbuddy'}"
+os.makedirs(wb55, exist_ok=True)
+c = sqlite3.connect(os.path.join(wb55, "workbuddy.db"))
+c.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT)")
+c.commit(); c.close()
+m._set_workbuddy_dir(wb55)
+m.BACKUP_DIR = m.WORKBUDDY_DIR / "migrate_backups"
+try:
+    rc = m.migrate(r"{UID_C}", target_uid=r"{UID_B}", skip_confirm=True)
+    print("F55_RET=", rc)
+except SystemExit as e:
+    print("F55_SYSEXIT=", e.code)
+""", encoding="utf-8")
+    r55 = run_py(drv55, tmp_root)
+    drv55.unlink(missing_ok=True)
+    check("K22 F-55：migrate() 源无数据时返回 3 而不抛 SystemExit（内部控制流解耦）",
+          r55.returncode == 0 and "F55_RET= 3" in r55.stdout, f"out={r55.stdout[-200:]}")
+
+    # K16：跨 OS 导入时子目录大小写比较按源路径形态（Windows 源忽略大小写保留相对段大小写）
+    _orig_ps16 = mp.platform.system
+    try:
+        mp.platform.system = lambda: "Darwin"
+        _c16 = sqlite3.connect(":memory:")
+        _c16.executescript(
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, primary_folder_path TEXT,"
+            " create_folder_path TEXT, deleted_at INTEGER, created_at INTEGER, updated_at INTEGER);"
+            "CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER DEFAULT 0);")
+        mp._copy_space_to_target(
+            _c16.cursor(), {"id": "sp16", "name": "跨OS组"},
+            [{"path": "c:/work/proj/Sub Dir", "sort_order": 1}], "u1", "/mac/newproj", "C:/Work/Proj", 100)
+        _fps16 = [r[0] for r in _c16.execute("SELECT path FROM space_folders")]
+        _c16.close()
+        check("K16/S-C#4：Windows 源路径子目录在模拟 POSIX 目标下按源大小写规则匹配并改写保留大小写",
+              _fps16 == ["/mac/newproj/Sub Dir"], str(_fps16))
+    finally:
+        mp.platform.system = _orig_ps16
+
+    print(f"\n[R4 自包含回归] 共 {len(passed)} 通过 / {len(failed)} 失败")
+    if failed:
+        print("FAILED LIST:", failed)
+    return passed, failed
+
+
 def unit_tests(home):
     """migrate.py / migrate_session.py 的纯函数级用例（不依赖 fixture 里的真实会话）"""
+    # 安全兜底：单测全程把 WORKBUDDY_MIGRATE_HOME 锁到传入的临时 home，防止任何
+    # 进程内调用 resolve_edition()（未显式传 home）意外解析到真实用户数据目录。
+    os.environ["WORKBUDDY_MIGRATE_HOME"] = str(Path(home).resolve())
     import io as _io
     import json as _json
     import shutil as _sh
     import subprocess as _sp
     import tempfile as _tf
-    from contextlib import redirect_stdout as _redirect_stdout
+    from contextlib import closing, redirect_stdout as _redirect_stdout
 
     print("\n[22] 单元级用例（migrate.py / migrate_session.py）")
     tmp = Path(_tf.mkdtemp(prefix="wb-unit-"))
+    conn_start = len(_OPEN_CONNS)
     old_env = os.environ.get("WORKBUDDY_MIGRATE_HOME")
     os.environ["WORKBUDDY_MIGRATE_HOME"] = str(tmp)
     try:
@@ -1212,8 +2377,9 @@ def unit_tests(home):
                      if isinstance(_nd, _ast.Call)
                      and isinstance(_nd.func, _ast.Name)
                      and _nd.func.id == "_backup_file_path")
-        check("7 处读取点全部调用 _backup_file_path", _calls == 7, str(_calls))
-        # 7 = 6 个还原循环 + 缺件检查（检查函数里也用了同名 srcf）
+        check("5 处读取点（含统一源文件补齐 helper）全部调用 _backup_file_path", _calls == 5, str(_calls))
+        # 5 = 源文件补齐 1 处 + 整库目标文件 1 处 + 精确回滚目标文件 2 处 + 缺件检查 1 处
+        # （源侧循环统一收口进 _ensure_src_files_present，防重试/双丢且守卫集中不漂移）
         _guards = sum(1 for _nd in _ast.walk(_tree)
                       if isinstance(_nd, _ast.If)
                       and isinstance(_nd.test, _ast.Compare)
@@ -1233,7 +2399,7 @@ def unit_tests(home):
                                and any(isinstance(_c, _ast.Constant) and _c.value is None
                                        for _c in _v.comparators)
                                for _v in _nd.test.values))
-        check("7 个读取点都有 srcf is None 守卫", _guards == 7, str(_guards))
+        check("5 个读取点都有 srcf is None 守卫", _guards == 5, str(_guards))
         # 内联表达式用 AST 定位：多空格 / 单引号 / 换变量名都抓得到，
         # 唯一合法的一处是 helper 自己那行 `entry.get("rel") or entry.get("name")`。
         _helper = next((_nd for _nd in _tree.body
@@ -1301,6 +2467,35 @@ def unit_tests(home):
               _meta_bad["copied_to"] == [_good_dst]
               and any("清理路径不在数据目录内" in x for x in _prz2),
               str(_meta_bad["copied_to"]))
+
+        # 根目录本身（cand == r）、内部符号链接逃逸一律拒绝
+        _meta_root = {"src_files": [], "dst_files": [], "override_files": [],
+                      "copied_to": [str(_root_a), str(_bpz)]}
+        _pr_root = []
+        ms._sanitize_restore_paths(_meta_root, _roots, _pr_root)
+        check("sanitizer：目录根本身（cand == r）被拒绝删除",
+              _meta_root["copied_to"] == [] and len(_pr_root) == 2, str(_meta_root))
+        _outside_dir = tmp / "san-outside"
+        _outside_dir.mkdir(parents=True, exist_ok=True)
+        (_outside_dir / "s.txt").write_text("keep", encoding="utf-8")
+        _link_in = _root_a / "projects" / "link-out"
+        _link_in.parent.mkdir(parents=True, exist_ok=True)
+        _made_link = False
+        try:
+            os.symlink(str(_outside_dir), str(_link_in), target_is_directory=True)
+            _made_link = True
+        except OSError:
+            import subprocess as _sp_sub
+            rr_lnk = _sp_sub.run(["cmd", "/c", "mklink", "/J", str(_link_in), str(_outside_dir)],
+                                 capture_output=True)
+            _made_link = (_link_in.exists() and rr_lnk.returncode == 0)
+        if _made_link:
+            _meta_sym = {"src_files": [], "dst_files": [], "override_files": [],
+                         "copied_to": [str(_link_in / "s.txt")]}
+            _pr_sym = []
+            ms._sanitize_restore_paths(_meta_sym, (_root_a / "projects",), _pr_sym)
+            check("sanitizer：projects 内指向外部目录的符号链接/联接点逃逸被拒绝",
+                  _meta_sym["copied_to"] == [] and len(_pr_sym) == 1, str(_meta_sym))
         # 旧实现用字符串 startswith，<root>2 这种同前缀目录会被误放行
         _sibling = str(_root_a) + "2"
         _meta_pref = {"src_files": [{"path": str(Path(_sibling) / "evil.jsonl"),
@@ -1326,8 +2521,9 @@ def unit_tests(home):
         # 单测里的 roots 是测试自己传的，保证不了调用点也传对；钉住参数本身
         _roots_txt = (_ast.unparse(_san_calls[0].args[1])
                       if len(_san_calls) == 1 and len(_san_calls[0].args) > 1 else "")
-        check("sanitizer roots 含两个 edition 根与备份自身",
-              all(x in _roots_txt for x in ("src_ep.root", "dst_ep.root", "bp")),
+        check("sanitizer roots 限定为两侧 projects_dir（不含 edition 根与备份目录）",
+              all(x in _roots_txt for x in ("src_ep.projects_dir", "dst_ep.projects_dir"))
+              and "src_ep.root" not in _roots_txt and "dst_ep.root" not in _roots_txt,
               _roots_txt)
 
         # [22.2] usage 缺表判定：rollback 的三处 ℹ️ 分支依赖它
@@ -1866,6 +3062,9 @@ def unit_tests(home):
         # 单元用例一律带 --force，否则在客户端运行时会先被拦下，测不到真正的断言点。
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
+        # 剥掉沙箱 PYTHONPATH：脚本检测到它会 os.execv re-exec，Windows 上
+        # 原进程立即退出 0，真实退出码被吞（与 run() 同一处理）
+        env.pop("PYTHONPATH", None)
         r = _sp.run(
             [sys.executable, str(ROOT / "scripts" / "migrate.py"),
              "--rollback", "x", "--source", "y", "--force"],
@@ -2064,7 +3263,770 @@ def unit_tests(home):
             _aw_raised = True
         check("原子写目标不可写时报错", _aw_raised)
         check("原子写失败后没有残留 .tmp", not (tmp / "atomic-target.tmp").exists())
+
+        # [22.5] 分组（spaces）重映射：「迁移成功但对话在分组/最近里隐身」的根因
+        # 是 space_id 仍指向源版本的分组（目标库 spaces 表没有这个 id）。
+        # 合成双版本库覆盖 reused / copied / cleared / kept 四路 + 回滚逆操作
+        # + --repair-spaces CLI。不依赖 fixture 里的真实会话。
+        _sp_home = tmp / "space-home"
+        _sp_dom = ms.resolve_edition("domestic", home=_sp_home)
+        _sp_intl = ms.resolve_edition("intl", home=_sp_home)
+        _SP_UID_D = "11111111-1111-1111-1111-111111111111"
+        _SP_UID_I = "22222222-2222-2222-2222-222222222222"
+
+        def _sp_mkdb(ep, folders_extra):
+            ep.root.mkdir(parents=True, exist_ok=True)
+            c = _new_conn(ep.db)
+            c.executescript(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT,"
+                " title TEXT, status TEXT DEFAULT 'Pending', created_at INTEGER,"
+                " updated_at INTEGER, last_activity_at INTEGER, deleted_at INTEGER,"
+                " space_id TEXT);"
+                "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL,"
+                " device_id TEXT NOT NULL, name TEXT NOT NULL, primary_folder_path TEXT,"
+                " create_folder_path TEXT, pinned INTEGER NOT NULL DEFAULT 0,"
+                " sort_order INTEGER, status TEXT NOT NULL DEFAULT 'active',"
+                " transport TEXT NOT NULL DEFAULT 'local',"
+                " deleted_at INTEGER NOT NULL DEFAULT -1,"
+                " created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+                " last_activity_at INTEGER);"
+            )
+            # 真实 _migrate_cross 在验证前会写 session_usage、登记 workspaces；
+            # 缺表会在验证前抛 OperationalError 让「验证失败」断言假绿（评审员指出的假阳性）
+            c.execute("CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER)")
+            c.execute("CREATE TABLE workspaces (path TEXT, last_opened_at INTEGER)")
+            if folders_extra:
+                c.execute("CREATE TABLE space_folders (space_id TEXT NOT NULL,"
+                          " path TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,"
+                          " type TEXT NOT NULL DEFAULT 'local', display_name TEXT)")
+            else:
+                c.execute("CREATE TABLE space_folders (space_id TEXT NOT NULL,"
+                          " path TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0)")
+            c.commit()
+            return c
+
+        def _sp_add_space(c, sid, uid, name, path, activity=1000):
+            c.execute("INSERT INTO spaces (id, user_id, device_id, name,"
+                      " primary_folder_path, created_at, updated_at, last_activity_at)"
+                      " VALUES (?,?,?,?,?,?,?,?)",
+                      (sid, uid, "dev-1", name, path, 1000, 1000, activity))
+            c.execute("INSERT INTO space_folders (space_id, path, sort_order)"
+                      " VALUES (?,?,0)", (sid, path))
+            c.commit()
+
+        check("路径归一化：尾部分隔符不影响比较",
+              ms._norm_fs_path("C:/proj/alpha/") == ms._norm_fs_path("C:/proj/alpha"))
+        if platform.system() == "Windows":
+            check("路径归一化：反斜杠与大小写（Windows）",
+                  ms._norm_fs_path("C:\\Proj\\Alpha") == ms._norm_fs_path("c:/proj/alpha"))
+
+        _sp_cd = _sp_mkdb(_sp_dom, True)
+        _sp_ci = _sp_mkdb(_sp_intl, False)   # 国际版少 type/display_name 列（版本漂移）
+        _sp_add_space(_sp_cd, "spA-dom", _SP_UID_D, "alpha", "C:\\proj\\alpha")
+        _sp_add_space(_sp_ci, "spA-intl", _SP_UID_I, "alpha", "C:\\proj\\alpha", activity=100)
+        _sp_add_space(_sp_cd, "spB-dom", _SP_UID_D, "beta", "C:\\proj\\beta")
+        _sp_add_space(_sp_ci, "spK", _SP_UID_I, "kept", "C:\\proj\\kept")
+
+        # A) reused：目标已有同路径分组 → 改指它，不新增分组；活动时间拨快
+        _sp_bp = tmp / "space-bp-a"; _sp_bp.mkdir()
+        _sp_meta = {}
+        _sp_row = {"id": "sp-s1", "user_id": _SP_UID_D, "space_id": "spA-dom",
+                   "cwd": "C:/proj/alpha", "last_activity_at": 5000}
+        _sp_final = ms._remap_space_for_migrate(_sp_ci, _sp_dom, _sp_row,
+                                                _SP_UID_I, _sp_bp, _sp_meta)
+        _sp_ci.commit()
+        check("reused：改指目标已有分组", _sp_final == "spA-intl", str(_sp_final))
+        check("reused：meta 记录 action 与活动时间原值",
+              _sp_meta["space_remap"]["action"] == "reused"
+              and _sp_meta["space_remap"]["activity_prev"] == 100,
+              str(_sp_meta.get("space_remap")))
+        check("reused：目标分组活动时间被拨到对话时间",
+              _sp_ci.execute("SELECT last_activity_at FROM spaces WHERE id='spA-intl'"
+                             ).fetchone()[0] == 5000)
+        check("reused：源分组快照已备份", (_sp_bp / "src_space.json").exists())
+        _sp_problems = []
+        ms._undo_space_remap(_sp_ci, _sp_meta, "sp-s1", _sp_problems)
+        _sp_ci.commit()
+        check("reused：回滚还原分组活动时间",
+              _sp_ci.execute("SELECT last_activity_at FROM spaces WHERE id='spA-intl'"
+                             ).fetchone()[0] == 100)
+
+        # B) copied：目标没有对应分组 → 整条复制（id 沿用、归属改写、列交集）
+        _sp_bp = tmp / "space-bp-b"; _sp_bp.mkdir()
+        _sp_meta = {}
+        _sp_row = {"id": "sp-s2", "user_id": _SP_UID_D, "space_id": "spB-dom",
+                   "cwd": "C:/proj/beta", "last_activity_at": 5000}
+        _sp_final = ms._remap_space_for_migrate(_sp_ci, _sp_dom, _sp_row,
+                                                _SP_UID_I, _sp_bp, _sp_meta)
+        _sp_ci.commit()
+        check("copied：沿用源分组 id", _sp_final == "spB-dom", str(_sp_final))
+        check("copied：分组归属改写为目标账号",
+              _sp_ci.execute("SELECT user_id FROM spaces WHERE id='spB-dom'"
+                             ).fetchone()[0] == _SP_UID_I)
+        check("copied：space_folders 按列交集复制",
+              _sp_ci.execute("SELECT COUNT(*) FROM space_folders WHERE space_id='spB-dom'"
+                             ).fetchone()[0] == 1)
+        _sp_problems = []
+        ms._undo_space_remap(_sp_ci, _sp_meta, "sp-s2", _sp_problems)
+        _sp_ci.commit()
+        check("copied：回滚删除复制的分组与 folders",
+              _sp_ci.execute("SELECT COUNT(*) FROM spaces WHERE id='spB-dom'"
+                             ).fetchone()[0] == 0
+              and _sp_ci.execute("SELECT COUNT(*) FROM space_folders WHERE space_id='spB-dom'"
+                                 ).fetchone()[0] == 0)
+        check("copied：回滚不影响源分组",
+              _sp_cd.execute("SELECT COUNT(*) FROM spaces WHERE id='spB-dom'"
+                             ).fetchone()[0] == 1)
+
+        # B2) copied 回滚护栏：复制的分组若被其他会话引用则不删
+        _sp_bp = tmp / "space-bp-b2"; _sp_bp.mkdir()
+        _sp_meta = {}
+        _sp_row = {"id": "sp-s2b", "user_id": _SP_UID_D, "space_id": "spB-dom",
+                   "cwd": "C:/proj/beta", "last_activity_at": 5000}
+        ms._remap_space_for_migrate(_sp_ci, _sp_dom, _sp_row, _SP_UID_I, _sp_bp, _sp_meta)
+        _sp_ci.execute("INSERT INTO sessions (id, user_id, space_id) VALUES ('other-s',"
+                       " ?, 'spB-dom')", (_SP_UID_I,))
+        _sp_ci.commit()
+        _sp_problems = []
+        ms._undo_space_remap(_sp_ci, _sp_meta, "sp-s2b", _sp_problems)
+        _sp_ci.commit()
+        check("copied：有其他会话引用时回滚不删分组",
+              _sp_ci.execute("SELECT COUNT(*) FROM spaces WHERE id='spB-dom'"
+                             ).fetchone()[0] == 1 and _sp_problems)
+        _sp_ci.execute("DELETE FROM sessions WHERE id='other-s'")
+        _sp_ci.execute("DELETE FROM spaces WHERE id='spB-dom'")
+        _sp_ci.execute("DELETE FROM space_folders WHERE space_id='spB-dom'")
+        _sp_ci.commit()
+
+        # C) cleared：源分组本就悬空且按 cwd 匹配不到 → 置空（宁可未分组也不隐身）
+        _sp_bp = tmp / "space-bp-c"; _sp_bp.mkdir()
+        _sp_meta = {}
+        _sp_row = {"id": "sp-s3", "user_id": _SP_UID_D, "space_id": "sp-ghost",
+                   "cwd": "C:/proj/gamma", "last_activity_at": 5000}
+        _sp_final = ms._remap_space_for_migrate(_sp_ci, _sp_dom, _sp_row,
+                                                _SP_UID_I, _sp_bp, _sp_meta)
+        _sp_ci.commit()
+        check("cleared：悬空引用置空", _sp_final is None
+              and _sp_meta["space_remap"]["action"] == "cleared", str(_sp_meta))
+
+        # D) kept：目标已有同 id 且归属正确的分组 → 不动
+        _sp_bp = tmp / "space-bp-d"; _sp_bp.mkdir()
+        _sp_meta = {}
+        _sp_row = {"id": "sp-s4", "user_id": _SP_UID_D, "space_id": "spK",
+                   "cwd": "C:/proj/kept", "last_activity_at": 5000}
+        _sp_final = ms._remap_space_for_migrate(_sp_ci, _sp_dom, _sp_row,
+                                                _SP_UID_I, _sp_bp, _sp_meta)
+        check("kept：归属正确的同 id 分组不动", _sp_final == "spK"
+              and _sp_meta["space_remap"]["action"] == "kept", str(_sp_meta))
+        _sp_cd.close()
+        _sp_ci.close()
+
+        # E) --repair-spaces CLI：修复旧版迁移遗留的悬空引用（独立合成 home）
+        _sp_home2 = tmp / "space-repair-home"
+        _sp_dom2 = ms.resolve_edition("domestic", home=_sp_home2)
+        _sp_intl2 = ms.resolve_edition("intl", home=_sp_home2)
+        _sp_cd2 = _sp_mkdb(_sp_dom2, True)
+        _sp_ci2 = _sp_mkdb(_sp_intl2, False)
+        _sp_add_space(_sp_cd2, "spA-dom", _SP_UID_D, "alpha", "C:\\proj\\alpha")
+        _sp_add_space(_sp_cd2, "spB-dom", _SP_UID_D, "beta", "C:\\proj\\beta")
+        _sp_add_space(_sp_ci2, "spA-intl", _SP_UID_I, "alpha", "C:\\proj\\alpha")
+        for _s, _sp in (("r1", "spA-dom"), ("r2", "spB-dom")):
+            _sp_ci2.execute("INSERT INTO sessions (id, cwd, user_id, title, space_id,"
+                            " created_at, updated_at, last_activity_at)"
+                            " VALUES (?,?,?,?,?,?,?,?)",
+                            (_s, "C:/proj/" + ("alpha" if _s == "r1" else "beta"),
+                             _SP_UID_I, "能搜到但不显示", _sp, 1, 1, 5000))
+        _sp_ci2.commit()
+        _sp_cd2.close()
+        _sp_ci2.close()
+        _sp_r = run(["--repair-spaces", "--dry-run", "--force"], _sp_home2)
+        check("repair：dry-run 成功", _sp_r.returncode == 0,
+              _sp_r.stdout[-300:] + _sp_r.stderr[-300:])
+        _sp_c = _new_conn(_sp_intl2.db)
+        check("repair：dry-run 不改库",
+              _sp_c.execute("SELECT space_id FROM sessions WHERE id='r1'"
+                            ).fetchone()[0] == "spA-dom")
+        _sp_c.close()
+        _sp_r = run(["--repair-spaces", "--yes", "--force"], _sp_home2)
+        check("repair：执行成功", _sp_r.returncode == 0,
+              _sp_r.stdout[-400:] + _sp_r.stderr[-400:])
+        _sp_c = _new_conn(_sp_intl2.db)
+        check("repair：r1 改挂已有分组",
+              _sp_c.execute("SELECT space_id FROM sessions WHERE id='r1'"
+                            ).fetchone()[0] == "spA-intl")
+        check("repair：r2 复制源分组",
+              _sp_c.execute("SELECT space_id FROM sessions WHERE id='r2'"
+                            ).fetchone()[0] == "spB-dom")
+        check("repair：复制的分组归属正确",
+              _sp_c.execute("SELECT user_id FROM spaces WHERE id='spB-dom'"
+                            ).fetchone()[0] == _SP_UID_I)
+        _sp_c.close()
+        check("repair：快照与变更日志已生成",
+              any((_sp_intl2.backup_dir / "repair_spaces").glob("*/changes.json")))
+        _sp_r = run(["--repair-spaces", "--yes", "--force"], _sp_home2)
+        check("repair：幂等（再跑无修复）",
+              _sp_r.returncode == 0 and "没有需要修复" in _sp_r.stdout,
+              _sp_r.stdout[-300:])
+
+        # F) 事务原子性回归：分组写入必须和 session 行同事务。
+        # 用触发器把新插入行的 user_id 改坏 → 写入验证必然失败 → 整段回滚。
+        # 若分组重映射放在 session INSERT 之前（最外层 SAVEPOINT 的 RELEASE
+        # 会直接 commit），复制的分组就会提前落盘，回滚后留下孤儿分组。
+        _sp_home3 = tmp / "space-atomic-home"
+        _sp_dom3 = ms.resolve_edition("domestic", home=_sp_home3)
+        _sp_intl3 = ms.resolve_edition("intl", home=_sp_home3)
+        # 写登录态快照：否则合成目标库 0 会话会在「无法确定目标 user_id」提前退出，
+        # 根本走不到目标写入与验证分支（之前就因此测不到断言点）
+        for _ep_s, _u_s in ((_sp_dom3, _SP_UID_D), (_sp_intl3, _SP_UID_I)):
+            _snap_dir = _ep_s.account_snapshot.parent
+            _snap_dir.mkdir(parents=True, exist_ok=True)
+            _ep_s.account_snapshot.write_text(
+                _json.dumps({"primary": {"uid": _u_s}}), encoding="utf-8")
+        _sp_cd3 = _sp_mkdb(_sp_dom3, True)
+        _sp_ci3 = _sp_mkdb(_sp_intl3, False)
+        _sp_add_space(_sp_cd3, "spF-dom", _SP_UID_D, "five", "C:\\proj\\five")
+        _sp_cd3.execute("INSERT INTO sessions (id, cwd, user_id, title, space_id,"
+                        " created_at, updated_at, last_activity_at)"
+                        " VALUES ('s5','C:/proj/five',?,'原子性', 'spF-dom',1,1,5000)",
+                        (_SP_UID_D,))
+        _sp_cd3.commit()
+        _sp_ci3.execute("CREATE TRIGGER sabotage AFTER INSERT ON sessions BEGIN "
+                        "UPDATE sessions SET user_id='sabotaged' WHERE id=NEW.id; END")
+        _sp_ci3.commit()
+        _sp_cd3.close()
+        _sp_ci3.close()
+        _sp_r = run(["--from", "domestic", "--to", "intl", "--session-id", "s5",
+                     "--yes", "--force", "--on-conflict", "overwrite"], _sp_home3)
+        check("atomic：验证失败时非零退出", _sp_r.returncode != 0,
+              _sp_r.stdout[-300:] + _sp_r.stderr[-300:])
+        check("atomic：确认走到目标库写入验证失败分支（非缺表等提前异常）",
+              "目标库写入验证失败" in _sp_r.stdout, _sp_r.stdout[-600:])
+        _sp_c = _new_conn(_sp_intl3.db)
+        check("atomic：回滚后无 session 行",
+              _sp_c.execute("SELECT COUNT(*) FROM sessions WHERE id='s5'"
+                            ).fetchone()[0] == 0)
+        check("atomic：回滚后无孤儿分组（分组写入不得提前提交）",
+              _sp_c.execute("SELECT COUNT(*) FROM spaces WHERE id='spF-dom'"
+                            ).fetchone()[0] == 0)
+        _sp_c.close()
+        _sp_c = _new_conn(_sp_dom3.db)
+        check("atomic：源对话未被删除",
+              _sp_c.execute("SELECT COUNT(*) FROM sessions WHERE id='s5'"
+                            ).fetchone()[0] == 1)
+        _sp_c.close()
+
+        # [22.6] migrate.py（整账号合并）的 spaces 一致性兜底：
+        # 正常改归属 + 同名合并后，仍可能漏下「指向他人分组 / 已软删分组 / 悬空分组」
+        # 的会话（历史遗留错挂引用）。migrate_spaces 应按 cwd 改挂本账号分组，匹配不到置空。
+        _ms_db = tmp / "ms-spaces.db"
+        _ms_c = _new_conn(_ms_db)
+        _ms_c.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, cwd TEXT,"
+            " deleted_at INTEGER, space_id TEXT);"
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL,"
+            " device_id TEXT NOT NULL, name TEXT NOT NULL, primary_folder_path TEXT,"
+            " create_folder_path TEXT, deleted_at INTEGER NOT NULL DEFAULT -1,"
+            " updated_at INTEGER, created_at INTEGER, last_activity_at INTEGER);"
+            "CREATE TABLE space_folders (space_id TEXT NOT NULL, path TEXT NOT NULL,"
+            " sort_order INTEGER NOT NULL DEFAULT 0);"
+        )
+        _ms_uid_s, _ms_uid_t, _ms_uid_x = "uid-src", "uid-dst", "uid-third"
+        for _spid, _u, _nm, _p, _del in (
+            ("sp-src-a", _ms_uid_s, "alpha", "/proj/alpha", -1),
+            ("sp-src-soft", _ms_uid_s, "soft", "/proj/soft", 12345),  # 软删的源分组
+            ("sp-third", _ms_uid_x, "third", "/other/third", -1),     # 第三方分组（不该被迁）
+            ("sp-dst-beta", _ms_uid_t, "beta", "/proj/beta", -1),
+        ):
+            _ms_c.execute("INSERT INTO spaces (id, user_id, device_id, name,"
+                          " primary_folder_path, deleted_at, created_at) VALUES (?,?,?,?,?,?,?)",
+                          (_spid, _u, "d", _nm, _p, _del, 1))
+        for _sid, _u, _cwd, _sp in (
+            ("ms-s1", _ms_uid_s, "/proj/alpha", "sp-src-a"),      # 正常随源分组迁走
+            ("ms-s2", _ms_uid_t, "/proj/beta", "sp-third"),       # 已属目标账号但挂着第三方分组
+            ("ms-s3", _ms_uid_t, "/proj/beta", "sp-src-soft"),    # 挂在软删分组上
+            ("ms-s4", _ms_uid_t, "/proj/nowhere", "sp-missing"),  # 悬空且无法按路径匹配 → 置空
+        ):
+            _ms_c.execute("INSERT INTO sessions (id, user_id, cwd, deleted_at, space_id)"
+                          " VALUES (?,?,?,NULL,?)", (_sid, _u, _cwd, _sp))
+        _ms_c.commit()
+        _old_db_path = migrate.DB_PATH
+        migrate.DB_PATH = Path(str(_ms_db))
+        try:
+            migrate.migrate_sessions(_ms_uid_s, _ms_uid_t)
+            migrate.migrate_spaces(_ms_uid_s, _ms_uid_t)
+        finally:
+            migrate.DB_PATH = _old_db_path
+        _ms_g = {r[0]: (r[1], r[2]) for r in _ms_c.execute(
+            "SELECT id, user_id, space_id FROM sessions")}
+        check("migrate.py：源分组正常改归属后原样保留",
+              _ms_g.get("ms-s1") == (_ms_uid_t, "sp-src-a"), str(_ms_g.get("ms-s1")))
+        check("migrate.py：误挂他人分组的会话改挂本账号同路径分组",
+              _ms_g.get("ms-s2") == (_ms_uid_t, "sp-dst-beta"), str(_ms_g.get("ms-s2")))
+        check("migrate.py：挂在软删分组上的会话改挂有效分组",
+              _ms_g.get("ms-s3") == (_ms_uid_t, "sp-dst-beta"), str(_ms_g.get("ms-s3")))
+        check("migrate.py：悬空且无法匹配的分组引用置空",
+              _ms_g.get("ms-s4") == (_ms_uid_t, None), str(_ms_g.get("ms-s4")))
+        check("migrate.py：第三方分组未被迁移",
+              _ms_c.execute("SELECT user_id FROM spaces WHERE id='sp-third'"
+                            ).fetchone()[0] == _ms_uid_x)
+        _ms_c.close()
+
+        # [22.7] 路径安全（target_uid 越界拒绝）、WAL 兜底备份、回滚分组逆操作保护
+        check("_is_safe_path_component：拒绝 .. / 绝对路径 / 分隔符 / 尾点",
+              not migrate._is_safe_path_component("../x")
+              and not migrate._is_safe_path_component(str(tmp))
+              and not migrate._is_safe_path_component("a/b")
+              and not migrate._is_safe_path_component("a\\b")
+              and not migrate._is_safe_path_component("..")
+              and not migrate._is_safe_path_component("bad.")
+              and migrate._is_safe_path_component(_SP_UID_D))
+
+        # 绑定到临时目录后 create_backup 拒绝危险 target_uid（断言不碰真实数据目录）
+        assert str(migrate.DB_PATH).startswith(str(tmp)), migrate.DB_PATH
+        _bk_dir_saved = migrate.BACKUP_DIR
+        migrate.BACKUP_DIR = tmp / "m07-backups"
+        try:
+            _bad_bk = False
+            try:
+                migrate.create_backup("../../escape", "20261226120000")
+            except RuntimeError:
+                _bad_bk = True
+            check("create_backup：危险 target_uid 直接拒绝且不删外部目录", _bad_bk)
+
+            # WAL 兜底备份：monkeypatch backup() 抛错 → VACUUM INTO 仍导出含 WAL 的行
+            _wdb = tmp / "wal-src.db"
+            _wc = _new_conn(_wdb)
+            _wc.execute("PRAGMA journal_mode=WAL")
+            _wc.execute("CREATE TABLE t (v TEXT)")
+            _wc.commit()
+            _wc.execute("INSERT INTO t VALUES ('in-wal')")
+            _wc.commit()
+            import sqlite3 as _sq_mod
+            _real_sql_conn = _sq_mod.connect
+
+            class _NoBkConn:
+                def __init__(self, c): self._c = c
+                def __getattr__(self, k): return getattr(self._c, k)
+                def __enter__(self): return self
+                def __exit__(self, *a): self._c.commit(); return False
+                def backup(self, *a, **k): raise RuntimeError("forced backup fail")
+                def close(self): self._c.close()
+
+            _orig_sq_connect = _sq_mod.connect
+            try:
+                _sq_mod.connect = lambda *a, **k: _NoBkConn(_real_sql_conn(*a, **k))
+                _vac_ok = migrate._backup_db(_wdb, tmp / "wal-bak.db")
+            finally:
+                _sq_mod.connect = _orig_sq_connect
+            _bc = _sq_mod.connect(str(tmp / "wal-bak.db"))
+            _vals = [r[0] for r in _bc.execute("SELECT v FROM t")]
+            _bc.close()
+            _wc.close()
+            check("WAL 兜底：backup API 失败时 VACUUM INTO 保留未落盘 WAL 行",
+                  _vac_ok and _vals == ["in-wal"], str(_vals))
+        finally:
+            migrate.BACKUP_DIR = _bk_dir_saved
+
+        # --rollback 篡改 meta target_uid 拒绝且外部目录保留（子进程）
+        _msub_home = tmp / "m-sub-home"
+        _msub_dom = ms.resolve_edition("domestic", home=_msub_home)
+        _msub_dom.root.mkdir(parents=True, exist_ok=True)
+        _mc = _new_conn(_msub_dom.db)
+        _mc.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+        _mc.execute("INSERT INTO sessions VALUES ('x')")
+        _mc.commit()
+        _mc.close()
+        _victim = tmp / "victim-untouched"
+        _victim.mkdir()
+        (_victim / "keep.txt").write_text("keep", encoding="utf-8")
+        _fbp = _msub_dom.backup_dir / "20261226129999_12345678"
+        _fbp.mkdir(parents=True, exist_ok=True)
+        _sh.copy2(str(_msub_dom.db), str(_fbp / "workbuddy.db"))
+        (_fbp / "meta.json").write_text(_json.dumps(
+            {"kind": "account", "target_uid": str(_victim)}), encoding="utf-8")
+        _rb = run(["--rollback", _fbp.name, "--yes", "--force"], _msub_home)
+        check("rollback：meta target_uid 绝对路径越界被拒（退非零、外部目录完好）",
+              _rb.returncode != 0 and (_victim / "keep.txt").exists(), f"rc={_rb.returncode}")
+
+        # 回滚 _undo_space_remap（helper 层单测）：易主不删 folders、归属匹配正常删组删 folders
+        _ui_c = _new_conn(tmp / "undo-space.db")
+        _ui_c.executescript(
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, last_activity_at INTEGER);"
+            "CREATE TABLE space_folders (space_id TEXT, path TEXT);"
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, space_id TEXT);"
+        )
+        _ui_c.execute("INSERT INTO spaces VALUES ('cp1', 'owner-other', 1)")
+        _ui_c.execute("INSERT INTO space_folders VALUES ('cp1', '/keep')")
+        _ui_c.commit()
+        _up = []
+        ms._undo_space_remap(_ui_c, {"space_remap": {"action": "copied", "copied_id": "cp1",
+                                                     "owner": "owner-origin"}}, "s-none", _up)
+        _ui_c.commit()
+        check("_undo_space_remap：归属不符未删 spaces 行时保留 folders",
+              _ui_c.execute("SELECT COUNT(*) FROM space_folders WHERE space_id='cp1'"
+                            ).fetchone()[0] == 1)
+        _ui_c.execute("INSERT INTO spaces VALUES ('cp2', 'owner-origin', 1)")
+        _ui_c.execute("INSERT INTO space_folders VALUES ('cp2', '/mine')")
+        _ui_c.commit()
+        ms._undo_space_remap(_ui_c, {"space_remap": {"action": "copied", "copied_id": "cp2",
+                                                     "owner": "owner-origin"}}, "s-none", [])
+        _ui_c.commit()
+        check("_undo_space_remap：归属匹配且无其他引用时确实删除 spaces 行（DB 结果验证，非恒真）",
+              _ui_c.execute("SELECT COUNT(*) FROM spaces WHERE id='cp2'").fetchone()[0] == 0
+              and _ui_c.execute("SELECT COUNT(*) FROM space_folders WHERE space_id='cp2'"
+                                ).fetchone()[0] == 0)
+        _ui_c.close()
+
+        # repair 失败退出码非 0（损坏的国际版库文件）
+        _rf_home = tmp / "repair-fail-home"
+        ms.resolve_edition("intl", home=_rf_home).root.mkdir(parents=True, exist_ok=True)
+        (_rf_home / ".workbuddy-ai" / "workbuddy.db").write_bytes(b"corrupt!" * 100)
+        _rr = run(["--repair-spaces", "intl", "--yes", "--force"], _rf_home)
+        check("repair-spaces：损坏库返回非零退出且不打印「没有需要修复」",
+              _rr.returncode != 0 and "没有需要修复的对话" not in _rr.stdout,
+              f"rc={_rr.returncode}")
+
+        # [22.7.1] 同版本跨账号 move / copy 的分组归属与回滚（CLI 级）
+        def _mk_msynth(home, edition, uid, with_space_col=True):
+            ep = ms.resolve_edition(edition, home=home)
+            ep.root.mkdir(parents=True, exist_ok=True)
+            c = _new_conn(ep.db)
+            extra = ", space_id TEXT" if with_space_col else ""
+            c.executescript(
+                f"CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT,"
+                f" title TEXT, custom_title TEXT, status TEXT DEFAULT 'completed',"
+                f" created_at INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 1,"
+                f" last_activity_at INTEGER DEFAULT 100, deleted_at INTEGER{extra});"
+                "CREATE TABLE session_usage (session_id TEXT PRIMARY KEY);"
+                "CREATE TABLE workspaces (path TEXT, last_opened_at INTEGER);"
+                "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, device_id TEXT,"
+                " name TEXT, primary_folder_path TEXT, create_folder_path TEXT,"
+                " deleted_at INTEGER NOT NULL DEFAULT -1, created_at INTEGER DEFAULT 1,"
+                " updated_at INTEGER DEFAULT 1, last_activity_at INTEGER DEFAULT 1);"
+                "CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER DEFAULT 0);"
+            )
+            ep.account_snapshot.parent.mkdir(parents=True, exist_ok=True)
+            ep.account_snapshot.write_text(
+                _json.dumps({"primary": {"uid": uid}}), encoding="utf-8")
+            c.commit()
+            return ep, c
+
+        _hm = tmp / "intra-ms-home"
+        _ep_hm, _c_hm = _mk_msynth(_hm, "domestic", _SP_UID_D)
+        _c_hm.execute("INSERT INTO spaces (id,user_id,name,primary_folder_path) VALUES"
+                      " ('gA',?, 'A组', 'C:/p/a'), ('gB',?, 'B组', 'C:/p/b')",
+                      (_SP_UID_D, _SP_UID_I))
+        _c_hm.execute("INSERT INTO sessions (id,cwd,user_id,title,space_id) VALUES"
+                      " ('im1','C:/p/a',?,'mv', 'gA'), ('ic1','C:/p/a',?,'cp','gA')",
+                      (_SP_UID_D, _SP_UID_D))
+        _c_hm.commit()
+        _r_mv = run(["--from", "domestic", "--to", "domestic", "--session-id", "im1",
+                     "--mode", "move", "--target-uid", _SP_UID_I, "--yes", "--force"], _hm)
+        _mv_row = _c_hm.execute("SELECT user_id, space_id FROM sessions WHERE id='im1'").fetchone()
+        _mv_sp_owner = _c_hm.execute("SELECT user_id FROM spaces WHERE id=?",
+                                     (_mv_row[1],)).fetchone()[0] if _mv_row and _mv_row[1] else None
+        check("同版本跨账号 move：会话与分组都改归目标账号",
+              _r_mv.returncode == 0 and _mv_row[0] == _SP_UID_I and _mv_sp_owner == _SP_UID_I,
+              f"{_mv_row} {_mv_sp_owner}")
+        _copied_gid = _mv_row[1]   # 迁移时给目标账号复制的新分组 id（与原 gA 不同）
+        _bks = sorted(( _hm / ".workbuddy" / "migrate_backups" / "session").iterdir())
+        _rb_mv = run(["--rollback", _bks[-1].name, "--yes", "--force"], _hm)
+        _mv_back = _c_hm.execute("SELECT user_id, space_id FROM sessions WHERE id='im1'").fetchone()
+        check("同版本跨账号 move 回滚：user_id 与原 space_id 都恢复",
+              _rb_mv.returncode == 0 and _mv_back == (_SP_UID_D, "gA"), str(_mv_back))
+        check("同版本跨账号 move 回滚：复制的新分组及其 folders 一并清除（不残留孤儿组）",
+              _copied_gid != "gA"
+              and _c_hm.execute("SELECT COUNT(*) FROM spaces WHERE id=?", (_copied_gid,)).fetchone()[0] == 0
+              and _c_hm.execute("SELECT COUNT(*) FROM space_folders WHERE space_id=?",
+                                (_copied_gid,)).fetchone()[0] == 0)
+
+        _r_cp = run(["--from", "domestic", "--to", "domestic", "--session-id", "ic1",
+                     "--mode", "copy", "--target-uid", _SP_UID_I, "--yes", "--force"], _hm)
+        _cp_others = _c_hm.execute(
+            "SELECT s.id, sp.user_id FROM sessions s LEFT JOIN spaces sp ON sp.id=s.space_id"
+            " WHERE s.id != 'ic1' AND s.id != 'im1'").fetchall()
+        check("同版本跨账号 copy：克隆副本的分组归属目标账号",
+              _r_cp.returncode == 0 and len(_cp_others) == 1 and _cp_others[0][1] == _SP_UID_I,
+              str(_cp_others))
+
+        # [22.7.2] 源无 space_id 列时跨版本覆盖：目标原分组有效才保留，软删/悬空/他人须修正（N10）
+        _hb = tmp / "backfill-home"
+        _ep_bd, _c_bd = _mk_msynth(_hb, "domestic", _SP_UID_D, with_space_col=False)
+        _ep_bi, _c_bi = _mk_msynth(_hb, "intl", _SP_UID_I, with_space_col=True)
+        _c_bd.executemany(
+            "INSERT INTO sessions (id,cwd,user_id,title) VALUES (?,?,?,?)",
+            [("bc1", "C:/p/x", _SP_UID_D, "src1"), ("bc2", "C:/nomatch", _SP_UID_D, "src2"),
+             ("bc3", "C:/p/x", _SP_UID_D, "src3"), ("bc4", "C:/nomatch4", _SP_UID_D, "src4")])
+        _c_bi.executemany(
+            "INSERT INTO spaces (id,user_id,name,primary_folder_path,deleted_at) VALUES (?,?,?,?,?)",
+            [("keep-g", _SP_UID_I, "g", "C:/p/x", -1),
+             ("soft-g", _SP_UID_I, "sg", "C:/soft", 123456),
+             ("other-g", _SP_UID_D, "og", "C:/other", -1)])
+        _c_bi.executemany(
+            "INSERT INTO sessions (id,cwd,user_id,title,space_id) VALUES (?,?,?,?,?)",
+            [("bc1", "C:/p/y", _SP_UID_I, "dst1", "keep-g"),
+             ("bc2", "C:/p/y", _SP_UID_I, "dst2", "soft-g"),
+             ("bc3", "C:/p/y", _SP_UID_I, "dst3", "other-g"),
+             ("bc4", "C:/p/y", _SP_UID_I, "dst4", "ghost-g-nonexist")])
+        _c_bd.commit(); _c_bi.commit()
+        _c_bd.close(); _c_bi.close()
+        for _sid_b in ("bc1", "bc2", "bc3", "bc4"):
+            (_ep_bd.projects_dir / "p-x").mkdir(parents=True, exist_ok=True)
+            # 源侧正文放在与 cwd 对应的真实目录（按 cwd_to_slug 建目录让 dst_dir 正确解析）
+            _sl_b = ms.cwd_to_slug({"bc1": "C:/p/x", "bc2": "C:/nomatch",
+                                    "bc3": "C:/p/x", "bc4": "C:/nomatch4"}[_sid_b])
+            (_ep_bd.projects_dir / _sl_b).mkdir(parents=True, exist_ok=True)
+            (_ep_bd.projects_dir / _sl_b / f"{_sid_b}.jsonl").write_text(f"body-{_sid_b}\n", encoding="utf-8")
+            _rb_bc = run(["--from", "domestic", "--to", "intl", "--session-id", _sid_b,
+                          "--yes", "--force", "--on-conflict", "overwrite"], _hb)
+            check(f"回填前置：{_sid_b} 迁移成功", _rb_bc.returncode == 0, _rb_bc.stdout[-300:])
+        _c_chk = _new_conn(_ep_bi.db)
+        _bf_map = dict(_c_chk.execute(
+            "SELECT id, space_id FROM sessions WHERE id IN ('bc1','bc2','bc3','bc4')").fetchall())
+        _c_chk.close()
+        check("源无 space_id 列：目标回填为合法存活本人分组时原样保留",
+              _bf_map.get("bc1") == "keep-g", str(_bf_map))
+        check("源无 space_id 列：目标回填为已软删分组时不保留（无 cwd 匹配则置 NULL）",
+              _bf_map.get("bc2") is None, str(_bf_map))
+        check("源无 space_id 列：目标回填为他人分组时改挂到 cwd 匹配的本人存活组",
+              _bf_map.get("bc3") == "keep-g", str(_bf_map))
+        check("源无 space_id 列：目标回填为悬空分组时置 NULL 不保留悬空引用",
+              _bf_map.get("bc4") is None, str(_bf_map))
+        _c_hm.close()
+
+        # [22.7.1b] 完整 rollback() 流程下的 _keep_target（N06）：DB 行保留时正文与任务也保留
+        _kt_home = tmp / "keep-target-home"
+        _ep_kd, _c_kd = _mk_msynth(_kt_home, "domestic", _SP_UID_D)
+        _ep_ki, _c_ki = _mk_msynth(_kt_home, "intl", _SP_UID_I)
+        _c_kd.execute("INSERT INTO sessions (id,cwd,user_id,title) VALUES ('kt1','C:/kt',?,'src-kt')", (_SP_UID_D,))
+        _c_ki.execute("INSERT INTO sessions (id,cwd,user_id,title) VALUES ('kt1','C:/kt',?,'dst-kt')", (_SP_UID_I,))
+        _c_kd.commit(); _c_ki.commit(); _c_kd.close(); _c_ki.close()
+        _kd_slug = ms.cwd_to_slug("C:/kt")
+        (_ep_kd.projects_dir / _kd_slug).mkdir(parents=True, exist_ok=True)
+        (_ep_kd.projects_dir / _kd_slug / "kt1.jsonl").write_text("KT_SRC_BODY\n", encoding="utf-8")
+        (_ep_ki.projects_dir / _kd_slug).mkdir(parents=True, exist_ok=True)
+        (_ep_ki.projects_dir / _kd_slug / "kt1.jsonl").write_text("KT_OLD_DST_BODY\n", encoding="utf-8")
+        _kt_tdir = _ep_ki.tasks_dir / "kt1"
+        _kt_tdir.mkdir(parents=True, exist_ok=True)
+        (_kt_tdir / "1.json").write_text('{"id":1}', encoding="utf-8")
+        _r_kt = run(["--from", "domestic", "--to", "intl", "--session-id", "kt1",
+                     "--mode", "move", "--on-conflict", "overwrite", "--yes", "--force"], _kt_home)
+        check("keep_target 前置：跨版本 move 覆盖成功", _r_kt.returncode == 0, _r_kt.stdout[-300:])
+        _bp_kt = sorted((_kt_home / ".workbuddy-ai" / "migrate_backups" / "session").iterdir())[-1]
+        (_bp_kt / "dst_session.json").unlink()   # 触发目标原行不可还原 → _keep_target=True
+        _rb_kt = run(["--rollback", _bp_kt.name, "--yes", "--force"], _kt_home)
+        _j_kt = _ep_ki.projects_dir / _kd_slug / "kt1.jsonl"
+        with closing(_conn(_ep_ki.db)) as _c_kt:
+            _row_kt = _c_kt.execute("SELECT title FROM sessions WHERE id='kt1'").fetchone()
+        check("keep_target：走完整回滚流程时迁移行、迁移正文与迁移任务均保留（非零退出但不毁文件）",
+              _rb_kt.returncode != 0 and _row_kt and _row_kt[0] == "src-kt"
+              and _j_kt.exists() and _j_kt.read_text(encoding="utf-8") == "KT_SRC_BODY\n"
+              and _kt_tdir.exists() and "精确回滚完成" not in _rb_kt.stdout,
+              f"rc={_rb_kt.returncode} row={_row_kt} j_exists={_j_kt.exists()}")
+
+        # [22.7.3] 复核轮 1 新问题的正式回归（bak.jsonl 绕过 / 空属主复制他人组 / 修复回滚边车与收尾写盘）
+        # (a) 源仅有 <sid>.bak.jsonl 无主 <sid>.jsonl：拒绝覆盖目标主正文
+        _bk_home = tmp / "bakjsonl-home"
+        _ep_bd2, _cb2 = _mk_msynth(_bk_home, "domestic", _SP_UID_D)
+        _ep_bi2, _cbi2 = _mk_msynth(_bk_home, "intl", _SP_UID_I)
+        _cb2.execute("INSERT INTO sessions (id,cwd,user_id,title) VALUES ('bk1','C:/bk',?,'src')", (_SP_UID_D,))
+        _cbi2.execute("INSERT INTO sessions (id,cwd,user_id,title) VALUES ('bk1','C:/bk',?,'dst')", (_SP_UID_I,))
+        _cb2.commit(); _cbi2.commit(); _cb2.close(); _cbi2.close()
+        _sl_bk = ms.cwd_to_slug("C:/bk")
+        (_ep_bd2.projects_dir / _sl_bk).mkdir(parents=True, exist_ok=True)
+        (_ep_bd2.projects_dir / _sl_bk / "bk1.bak.jsonl").write_text("only-bak\n", encoding="utf-8")
+        (_ep_bi2.projects_dir / _sl_bk).mkdir(parents=True, exist_ok=True)
+        _dst_main_bk = _ep_bi2.projects_dir / _sl_bk / "bk1.jsonl"
+        _dst_main_bk.write_text("MAIN_TARGET_KEEP\n", encoding="utf-8")
+        _r_bk = run(["--from", "domestic", "--to", "intl", "--session-id", "bk1",
+                     "--mode", "copy", "--on-conflict", "overwrite", "--yes", "--force"], _bk_home)
+        check("缺正文保护：源仅有 <sid>.bak.jsonl 不算主正文，拒绝覆盖且目标主 <sid>.jsonl 完好",
+              _r_bk.returncode != 0 and _dst_main_bk.exists()
+              and _dst_main_bk.read_text(encoding="utf-8") == "MAIN_TARGET_KEEP\n",
+              f"rc={_r_bk.returncode} exists={_dst_main_bk.exists()}")
+
+        # (b) 源会话 user_id 为 "" 时错挂第三方分组：同样不复制他人分组
+        import sqlite3 as _sq_i
+        _mc = _sq_i.connect(":memory:")
+        _mc.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, space_id TEXT, cwd TEXT, user_id TEXT);"
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT,"
+            " primary_folder_path TEXT, deleted_at INTEGER DEFAULT -1);"
+            "CREATE TABLE space_folders (space_id TEXT, path TEXT);"
+            "INSERT INTO spaces (id,user_id,name,primary_folder_path) VALUES ('spC','third-uid','第三方组','C:/sec');"
+            "INSERT INTO space_folders VALUES ('spC','C:/sec/sub');")
+        # 直接调用内部校验逻辑所属函数（在 conn 上模拟目标库 spaces，src_ep 用内存临时库）
+        _src_db_tmp = tmp / "src-owner-empty.db"
+        _sc_w = _sq_i.connect(str(_src_db_tmp))
+        _sc_w.executescript(
+            "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT,"
+            " primary_folder_path TEXT, deleted_at INTEGER DEFAULT -1);"
+            "CREATE TABLE space_folders (space_id TEXT, path TEXT);"
+            "INSERT INTO spaces VALUES ('spC','third-uid','第三方组','C:/sec',-1);"
+            "INSERT INTO space_folders VALUES ('spC','C:/sec/sub');")
+        _sc_w.commit(); _sc_w.close()
+        # 目标库 sessions 行负责打开事务（_remap_space_for_migrate 在事务内调用）
+        _mc.execute("INSERT INTO sessions VALUES ('sx','spC','C:/mine', '')")
+        _mc.commit()
+        _ep_fake_src = ms.resolve_edition("domestic", home=tmp / "fake-home")
+        # 用 dataclasses.replace 构造指向 _src_db_tmp 的 EditionPaths
+        import dataclasses as _dc_mod
+        _ep_src_tmp = _dc_mod.replace(_ep_fake_src, root=_src_db_tmp.parent, db=_src_db_tmp)
+        _m_bmp = tmp / "owner-bp"
+        _m_bmp.mkdir(parents=True, exist_ok=True)
+        _fin_own = ms._remap_space_for_migrate(
+            _mc, _ep_src_tmp, {"space_id": "spC", "user_id": "", "cwd": "C:/mine"},
+            "target-uid", _m_bmp, {})
+        _names_own = [r[0] for r in _mc.execute("SELECT name FROM spaces WHERE user_id='target-uid'")]
+        check("源会话 user_id 为空时错挂他人分组：不复制他人分组名称与目录",
+              _fin_own != "spC" and "第三方组" not in _names_own, f"{_fin_own} {_names_own}")
+        _mc.close()
+
+        # (c) _rollback_repair：失败时边车移回原位不丢 WAL 行、成功/失败均无 restore-tmp 残留
+        # 安全隔离：_rollback_repair 内部按环境变量解析 edition，必须把 env 锁到临时 home
+        # 并断言解析结果确为临时库，finally 恢复原 env，绝不允许触碰真实库！
+        _rb_r_home = tmp / "rb-repair-sidecar"
+        _prev_rb_env = os.environ.get("WORKBUDDY_MIGRATE_HOME")
+        os.environ["WORKBUDDY_MIGRATE_HOME"] = str(_rb_r_home)
+        try:
+            ep_dom_rs = ms.resolve_edition("domestic")
+            assert ep_dom_rs.db.parent.parent == _rb_r_home.resolve(), (
+                f"安全锁：测试库必须位于临时目录下，实际 {ep_dom_rs.db}")
+            ep_dom_rs.root.mkdir(parents=True, exist_ok=True)
+            _cr = _new_conn(ep_dom_rs.db)
+            try:
+                _cr.execute("PRAGMA journal_mode=WAL")
+                _cr.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, space_id TEXT)")
+                _cr.execute("INSERT INTO sessions VALUES ('base', NULL)")
+                _cr.commit()
+                _snap_src_dir = tmp / "repair-bp-sidecar"
+                _snap_src_dir.mkdir(parents=True, exist_ok=True)
+                assert ms.snapshot_db(ep_dom_rs.db, _snap_src_dir / "snapshot.db")
+                _cr.execute("PRAGMA wal_autocheckpoint=0")
+                _cr.execute("INSERT INTO sessions VALUES ('wal-u1', NULL), ('wal-u2', NULL)")
+                _cr.commit()
+                (_snap_src_dir / "meta.json").write_text(_json.dumps(
+                    {"kind": "repair_spaces", "edition": "domestic", "tag": _snap_src_dir.name}),
+                    encoding="utf-8")
+                _real_replace = os.replace
+                _ctx_m = __import__("contextlib")
+                _io_m = __import__("io")
+                try:
+                    os.replace = lambda a, b: (_ for _ in ()).throw(OSError("simulated replace busy"))
+                    with _ctx_m.redirect_stdout(_io_m.StringIO()):
+                        _rb_ret = ms._rollback_repair(
+                            _snap_src_dir, {"edition": "domestic"}, assume_yes=True)
+                finally:
+                    os.replace = _real_replace
+                _cc1 = _new_conn(ep_dom_rs.db)
+                try:
+                    _vals_back = sorted(r[0] for r in _cc1.execute("SELECT id FROM sessions").fetchall())
+                finally:
+                    _cc1.close()
+                _tmp_left = list(ep_dom_rs.db.parent.glob("*.restore-tmp-*"))
+                check("_rollback_repair：replace 失败时 -wal/-shm 已移回原位（未丢 WAL 已提交数据）且返回 False",
+                      _rb_ret is False and _vals_back == ["base", "wal-u1", "wal-u2"] and not _tmp_left,
+                      f"{_vals_back} tmp={_tmp_left}")
+            finally:
+                _cr.close()
+            with _ctx_m.redirect_stdout(_io_m.StringIO()):
+                _rb_ok2 = ms._rollback_repair(_snap_src_dir, {"edition": "domestic"}, assume_yes=True)
+            _tmp_left2 = list(ep_dom_rs.db.parent.glob("*.restore-tmp-*"))
+            _cc2 = _new_conn(ep_dom_rs.db)
+            try:
+                _ids_after2 = sorted(r[0] for r in _cc2.execute("SELECT id FROM sessions").fetchall())
+            finally:
+                _cc2.close()
+            check("_rollback_repair：成功路径无 .restore-tmp 主文件/边车残留且快照已还原",
+                  _rb_ok2 is True and not _tmp_left2 and _ids_after2 == ["base"],
+                  f"rb_ok2={_rb_ok2} ids={_ids_after2} tmp={_tmp_left2}")
+        finally:
+            if _prev_rb_env is None:
+                os.environ.pop("WORKBUDDY_MIGRATE_HOME", None)
+            else:
+                os.environ["WORKBUDDY_MIGRATE_HOME"] = _prev_rb_env
+
+        # [22.8] 沙箱 shim 剥离 + 重开（真实子进程 + 假 sitecustomize 标记 + 含空格路径/参数 + 退出码透传）
+        # 原 PYTHONPATH 保持不动（子进程 env 单独设置，不污染测试进程环境）
+        import subprocess as _subp
+        _shim_dir = tmp / "fake shim dir"
+        _shim_dir.mkdir(parents=True, exist_ok=True)
+        (_shim_dir / "sitecustomize.py").write_text(
+            "import os\n"
+            "_m = os.environ.get('WB_TEST_SHIM_MARKER')\n"
+            "if _m:\n"
+            "    with open(_m, 'a', encoding='utf-8') as _f:\n"
+            "        _f.write('shim-loaded\\n')\n", encoding="utf-8")
+        _script_space_dir = tmp / "script dir with space"
+        _script_space_dir.mkdir(parents=True, exist_ok=True)
+        for _sname in ("spaces_common.py", "migrate.py", "migrate_session.py", "migrate_project.py"):
+            # spaces_common.py 为 scripts/ 分发包的标准组成部分（公共 spaces 模块，K21），随包一起复制
+            _sh.copy2(str(ROOT / "scripts" / _sname), str(_script_space_dir / _sname))
+        _synthetic_home = tmp / "shim-test-home"
+        ms.resolve_edition("domestic", home=_synthetic_home).root.mkdir(parents=True, exist_ok=True)
+        _sdb = _synthetic_home / ".workbuddy" / "workbuddy.db"
+        _sc = _new_conn(_sdb)
+        _sc.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, last_activity_at INTEGER, deleted_at INTEGER, user_id TEXT)")
+        _sc.commit(); _sc.close()
+
+        for _sname in ("migrate.py", "migrate_session.py", "migrate_project.py"):
+            _marker = tmp / f"marker-{ _sname }.log"
+            _env = dict(os.environ, PYTHONPATH=str(_shim_dir), WB_TEST_SHIM_MARKER=str(_marker),
+                        WORKBUDDY_MIGRATE_HOME=str(_synthetic_home))
+            # 1) 脚本路径含空格 + PYTHONPATH 有真 shim：剥离后重开应正常打印 --help 且 shim 只在外层加载 1 次
+            _r1 = _subp.run([sys.executable, "-B", str(_script_space_dir / _sname), "--help"],
+                            env=_env, capture_output=True, text=True, timeout=60)
+            _mark_lines = _marker.read_text(encoding="utf-8").splitlines() if _marker.exists() else []
+            check(f"{_sname}：含空格脚本路径剥离 shim 后正常启动且子进程不再加载 shim",
+                  _r1.returncode == 0 and "usage:" in _r1.stdout.lower() and len(_mark_lines) == 1,
+                  f"rc={_r1.returncode} marks={len(_mark_lines)} out={_r1.stdout[-150:]} err={_r1.stderr[-200:]}")
+
+        # 2) 参数含空格 + 子进程业务失败非零退出码透传（Windows execv 会吞成 0，subprocess.call 应透传 1）
+        _m2 = tmp / "marker-passthrough.log"
+        _env2 = dict(os.environ, PYTHONPATH=str(_shim_dir), WB_TEST_SHIM_MARKER=str(_m2),
+                     WORKBUDDY_MIGRATE_HOME=str(_synthetic_home))
+        _r_mp_err = _subp.run(
+            [sys.executable, "-B", str(_script_space_dir / "migrate_project.py"),
+             "info", "not exist 中文 带空格 包.wbproj"],
+            env=_env2, capture_output=True, text=True, timeout=60)
+        check("migrate_project：含空格参数原样传递且非零退出码透传（rc==1 而非被吞成 0）",
+              _r_mp_err.returncode == 1 and "包不存在" in _r_mp_err.stdout,
+              f"rc={_r_mp_err.returncode} out={_r_mp_err.stdout[-200:]} err={_r_mp_err.stderr[-200:]}")
+
+        _r_ms_err = _subp.run(
+            [sys.executable, "-B", str(_script_space_dir / "migrate_session.py"),
+             "--session-id", "no-such-id 123", "--dry-run", "--yes", "--force"],
+            env=dict(_env2), capture_output=True, text=True, timeout=60)
+        check("migrate_session：剥离 shim 后业务失败非零退出码透传（rc==1）",
+              _r_ms_err.returncode == 1 and "找不到对话" in _r_ms_err.stdout,
+              f"rc={_r_ms_err.returncode} out={_r_ms_err.stdout[-200:]} err={_r_ms_err.stderr[-200:]}")
+
+        _r_m_err = _subp.run(
+            [sys.executable, "-B", str(_script_space_dir / "migrate.py"),
+             "--source", "../bad 越界", "--target", _SP_UID_D, "--yes"],
+            env=dict(_env2), capture_output=True, text=True, timeout=60)
+        check("migrate.py：剥离 shim 后路径越界拒绝且非零退出码透传（rc==1）",
+              _r_m_err.returncode == 1 and "非法路径成分" in _r_m_err.stdout,
+              f"rc={_r_m_err.returncode} out={_r_m_err.stdout[-200:]} err={_r_m_err.stderr[-200:]}")
+
+        # 3) 三个脚本被 import 时（__name__ != __main__）不重开宿主进程
+        for _sname in ("migrate.py", "migrate_session.py", "migrate_project.py"):
+            _modn = _sname[:-3]
+            _code_imp = ("import sys; sys.path.insert(0, " + repr(str(_script_space_dir)) + "); "
+                         f"import {_modn}; print('IMPORT_OK_NO_EXEC')")
+            _ri = _subp.run([sys.executable, "-c", _code_imp], env=_env2,
+                            capture_output=True, text=True, timeout=60)
+            check(f"{_modn} 被 import 时不重开宿主进程",
+                  _ri.returncode == 0 and "IMPORT_OK_NO_EXEC" in _ri.stdout and _ri.stdout.count("IMPORT_OK_NO_EXEC") == 1,
+                  f"rc={_ri.returncode} out={_ri.stdout[-200:]}")
+        # 第四轮外部复查（S-A/S-B/S-C/S-D）正式固化回归测试（计入全局 PASS/FAIL）
+        with _tf.TemporaryDirectory(prefix="r4-reg-") as _r4_dir:
+            _r4_p, _r4_f = _r4_review_regressions(Path(_r4_dir), str(ROOT / 'scripts'))
+        PASS.extend(_r4_p)
+        FAIL.extend(_r4_f)
     finally:
+        # Windows 删除数据库前须释放句柄，保留调用方已有的连接。
+        _close_open_conns(keep=conn_start)
         if old_env is None:
             os.environ.pop("WORKBUDDY_MIGRATE_HOME", None)
         else:
@@ -2073,7 +4035,7 @@ def unit_tests(home):
             migrate._stdin_can_prompt = _orig_can_prompt
         except Exception:
             pass    # import 就失败时这个桩也不存在
-        _sh.rmtree(str(tmp), ignore_errors=True)
+        _sh.rmtree(tmp)
 
 
 
@@ -2097,6 +4059,7 @@ def migrate_py_e2e(home):
         env = dict(os.environ)
         env["WORKBUDDY_MIGRATE_HOME"] = str(home)
         env["PYTHONIOENCODING"] = "utf-8"
+        env.pop("PYTHONPATH", None)   # 防 os.execv re-exec 吞退出码（见 run()）
         return subprocess.run(
             [PY, str(mig), "--dir", str(dom_dir)] + args, env=env, capture_output=True,
             text=True, encoding="utf-8", errors="replace", input=stdin, timeout=180,
@@ -2247,6 +4210,7 @@ def task_restore_e2e(home):
         env = dict(os.environ)
         env["WORKBUDDY_MIGRATE_HOME"] = str(home)
         env["PYTHONIOENCODING"] = "utf-8"
+        env.pop("PYTHONPATH", None)   # 防 os.execv re-exec 吞退出码（见 run()）
         return subprocess.run(
             [PY, str(mig), "--dir", str(dom)] + args, env=env, capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=180,

@@ -43,3 +43,6 @@ storage.json
 # ai
 /.workbuddy-ai
 /.workbuddy
+
+# 本地测试 fixture 目录（若复制真实库测试可能含个人对话，防止误 git add）
+.tmp-test-run/

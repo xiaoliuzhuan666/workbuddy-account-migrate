@@ -22,8 +22,8 @@ import csv
 import json
 import os
 import platform
+import posixpath
 import re
-import stat
 import subprocess
 import sys
 
@@ -62,11 +62,15 @@ from pathlib import Path
 def _strip_sandbox_shim():
     """WorkBuddy 会话内运行时，注入的 PYTHONPATH 指向沙箱 shim（sitecustomize.py），
     会劫持 Path.mkdir 等文件操作：即使 exist_ok=True，目录已存在也抛 EEXIST。
-    本脚本仅用标准库，直接剥离 PYTHONPATH 后 re-exec 自身，根治劫持。
-    （等价于 `env -u PYTHONPATH python3 migrate.py ...`，但用户无需记住特殊用法）
+    本脚本仅用标准库。POSIX 直接 execv 替换进程；Windows 的 os.execv 会把含空格的
+    路径/参数拆散且父进程立即退 0（吞掉子进程真实退出码），故 Windows 改用
+    subprocess.call 透传退出码。
     """
     if os.environ.pop("PYTHONPATH", None) is not None:
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        args = [sys.executable] + sys.argv
+        if os.name == "nt":
+            sys.exit(subprocess.call(args))
+        os.execv(sys.executable, args)
 
 
 def restart_client(delay=3):
@@ -113,6 +117,33 @@ def _looks_like_uid(name: str) -> bool:
     return bool(UUID_RE.match(name or ""))
 
 
+def _is_safe_path_component(v) -> bool:
+    """v 作为单个目录/文件名成分拼进数据目录路径是否安全
+
+    Path 拼接遇到绝对路径右侧会丢弃左侧基目录、且不折叠 `..`；凡是要拼进
+    CONNECTORS_DIR / BACKUP_DIR / MEMORY_DIR 的 uid（含 meta.json 里读出的）
+    都必须先过这一关。UUID 格式仍走 _looks_like_uid 提示，这里专防路径越界。
+    """
+    if not isinstance(v, str) or not v or v in (".", ".."):
+        return False
+    if "/" in v or "\\" in v or ":" in v or "\x00" in v or os.path.isabs(v):
+        return False
+    if v != v.strip() or v.endswith("."):
+        return False   # Windows 首尾空格与尾点会被文件系统规范化吞掉
+    return True
+
+import sys as _sys_sc
+from pathlib import Path as _Path_sc
+_sc_dir = str(_Path_sc(__file__).resolve().parent)
+if _sc_dir not in _sys_sc.path:
+    _sys_sc.path.insert(0, _sc_dir)
+from spaces_common import (
+    ensure_writable as _ensure_writable,
+    is_link_or_reparse as _is_link_or_reparse,
+    norm_fs_path as _norm_fs_path,
+)
+
+
 # 探测到「两个版本同时装」时填充：{"domestic": Path, "intl": Path}
 # 由 main() / diagnose() / 交互式向导读取，用来提示用户明确指定版本。
 _DUAL_EDITION = {}
@@ -142,28 +173,65 @@ def _scan_edition(wb_dir):
     刻意不复用 get_session_counts()：那个函数只统计当前 WORKBUDDY_DIR 全局，
     而这里要同时看两个版本。
 
-    先试只读 URI；WAL 库在客户端已退出、-shm 不存在时，mode=ro 可能打不开，
-    此时退回普通连接（只做 SELECT，不写任何东西）。
+    性能与只读兼顾（评审 N19）：
+      1. 无 -wal 或 -wal 为空（客户端正常关闭已 checkpoint 的常见情形）→ 直接
+         `mode=ro&immutable=1` 只读原库，不建 -shm、不复制整个大库；
+      2. 非空 WAL 时复制主库、WAL 和已有的 SHM 到临时目录查询，避免只读连接
+         改写原目录的共享内存文件。
     """
     db = Path(wb_dir) / "workbuddy.db"
     if not db.exists():
         return 0, 0
-    for open_conn in (
-        lambda: sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True),
-        lambda: sqlite3.connect(str(db)),
-    ):
+    uri = db.resolve().as_uri()
+    wal = Path(str(db) + "-wal")
+    shm = Path(str(db) + "-shm")
+    try:
+        wal_nonempty = wal.exists() and wal.stat().st_size > 0
+    except OSError:
+        wal_nonempty = True
+
+    # 1) 无未落盘 WAL：immutable 只读直读原库（绝不写 -shm/-wal、零复制）
+    if not wal_nonempty:
         conn = None
         try:
-            conn = open_conn()
+            conn = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)
             total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             uids = conn.execute("SELECT COUNT(DISTINCT user_id) FROM sessions").fetchone()[0]
             return total, uids
         except Exception:
-            continue
+            pass
         finally:
             if conn is not None:
                 conn.close()
-    return None, None
+    # 2) 只要存在非空 WAL，就不直连原库：SQLite 即使 mode=ro 打开带 WAL 的库也会改写
+    # -shm 头部索引（评审 S-C#2 实测 -shm 哈希被改变）。统一复制主库+WAL+SHM 到临时
+    # 目录再恢复读取，保证原目录所有文件内容与 mtime 零改动。
+
+    # 3) 在临时副本上恢复/读取（含 -shm 副本以加速一致性恢复），原库目录零写入
+    import tempfile
+    tmp_dir = None
+    conn = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="wb-scan-")
+        dst_db = Path(tmp_dir) / "workbuddy.db"
+        shutil.copy2(str(db), str(dst_db))
+        if wal.exists():
+            shutil.copy2(str(wal), Path(str(dst_db) + "-wal"))
+        if shm.exists():
+            shutil.copy2(str(shm), Path(str(dst_db) + "-shm"))
+        conn = sqlite3.connect(str(dst_db))
+        total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        uids = conn.execute("SELECT COUNT(DISTINCT user_id) FROM sessions").fetchone()[0]
+        conn.close()
+        conn = None
+        return total, uids
+    except Exception:
+        return None, None
+    finally:
+        if conn is not None:
+            conn.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _edition_stat_text(wb_dir):
@@ -191,6 +259,8 @@ def _find_workbuddy_dir():
     global _DUAL_EDITION
     domestic = _home() / ".workbuddy"
     intl = _home() / ".workbuddy-ai"
+    _guard_test_dir(domestic)
+    _guard_test_dir(intl)
     has_domestic = _dir_in_use(domestic)
     has_intl = _dir_in_use(intl)
 
@@ -301,13 +371,22 @@ def _storage_json_for(wb_dir: Path):
     return _get_storage_json_path()
 
 
+def _guard_test_dir(p):
+    """委托 spaces_common.guard_test_home（测试结构性 home 防呆，三脚本共用）"""
+    from spaces_common import guard_test_home
+    guard_test_home(p)
+
+
+
 def _set_workbuddy_dir(path):
     """设置数据目录并重算所有派生路径（供 --dir / --intl 调用）"""
     global WORKBUDDY_DIR, DB_PATH, MEMORY_DIR, CONNECTORS_DIR, TASKS_DIR
     global STORAGE_JSON, ACCOUNT_SNAPSHOT, BACKUP_DIR
     # resolve()：--dir ./data 这类相对路径若原样保留，后面 Path.as_uri() 会抛
     # ValueError("relative path")，在线备份与只读校验都会静默降级
-    WORKBUDDY_DIR = Path(path).expanduser().resolve()
+    _resolved_dir = Path(path).expanduser().resolve()
+    _guard_test_dir(_resolved_dir)
+    WORKBUDDY_DIR = _resolved_dir
     DB_PATH = WORKBUDDY_DIR / "workbuddy.db"
     MEMORY_DIR = WORKBUDDY_DIR / "memory"
     CONNECTORS_DIR = WORKBUDDY_DIR / "connectors"
@@ -317,18 +396,7 @@ def _set_workbuddy_dir(path):
     BACKUP_DIR = WORKBUDDY_DIR / "migrate_backups"
 
 
-WORKBUDDY_DIR = _find_workbuddy_dir()
-DB_PATH = WORKBUDDY_DIR / "workbuddy.db"
-MEMORY_DIR = WORKBUDDY_DIR / "memory"
-CONNECTORS_DIR = WORKBUDDY_DIR / "connectors"
-TASKS_DIR = WORKBUDDY_DIR / "tasks"
-STORAGE_JSON = _storage_json_for(WORKBUDDY_DIR)
-
-# 国际版登录态权威来源：account-snapshot.json 的 primary.uid
-ACCOUNT_SNAPSHOT = WORKBUDDY_DIR / "storage" / "skeleton" / "account-snapshot.json"
-
-# 备份目录
-BACKUP_DIR = WORKBUDDY_DIR / "migrate_backups"
+_set_workbuddy_dir(_find_workbuddy_dir())
 
 
 def get_client_login_uid():
@@ -520,6 +588,16 @@ def get_all_user_ids():
             cur.execute("SELECT DISTINCT user_id FROM sessions WHERE user_id IS NOT NULL")
             for row in cur.fetchall():
                 user_ids.add(row[0])
+            # spaces 表也算账号来源：只有分组、还没有会话的账号不能从向导/诊断里漏掉
+            try:
+                alive_cond = (" AND (deleted_at IS NULL OR deleted_at = -1)"
+                              if _table_has_column(cur, "spaces", "deleted_at") else "")
+                cur.execute("SELECT DISTINCT user_id FROM spaces WHERE user_id IS NOT NULL"
+                            + alive_cond)
+                for row in cur.fetchall():
+                    user_ids.add(row[0])
+            except sqlite3.OperationalError:
+                pass   # 旧库没有 spaces 表
         except sqlite3.OperationalError as e:
             # 「库读不到」与「库里没有账号」是两件事，否则 --diagnose 会打印
             # 「0 个账号」，比报错更误导。两个调用点各调一次，用模块级标记去重。
@@ -545,6 +623,15 @@ def get_all_user_ids():
                 # 只认 UUID 形态的目录（"含连字符"会把普通目录误判成账号）
                 if _looks_like_uid(d.name):
                     user_ids.add(d.name)
+
+    # 当前登录账号本身也是合法账号：刚切换到的新账号可能还没有任何 session/
+    # memory/connector，但若旧账号有数据，向导/诊断必须把它列出来作为可选目标
+    try:
+        cur_uid = get_current_user_id(verbose=False)
+        if cur_uid and (_looks_like_uid(cur_uid) or cur_uid in user_ids):
+            user_ids.add(cur_uid)
+    except Exception:
+        pass
 
     return sorted(user_ids)
 
@@ -696,7 +783,8 @@ def diagnose():
             print("   ⚠️  但本机装着两个版本，这个结论只覆盖 "
                   f"{WORKBUDDY_DIR.name} —— 另一个版本的数据没算进来，")
             print("      别据此下结论，换 --intl / --dir 再诊断一次。")
-        return
+        # 退出码 3 = 未做改动（与 README 退出码表及本函数提交说明一致；以前裸 return 退 0）
+        return 3
 
     # 建议迁移方向：按数据量排序，只对真正有数据的账号给命令（0 session + 0KB 的噪音不列）
     other_uids = [u for u in all_uids if u != current_uid]
@@ -712,11 +800,13 @@ def diagnose():
             print(f"   {uid[:20]}... → 当前账号 ({sc} sessions, {ms / 1024:.1f}KB memory)")
 
         targets = [u for u in other_uids
-                   if session_counts.get(u, 0) > 0 or memory_sizes.get(u, 0) > 0]
+                   if (session_counts.get(u, 0) > 0 or memory_sizes.get(u, 0) > 0
+                       or space_counts.get(u, 0) > 0 or connector_info.get(u))]
         if targets:
             print(f"\n   执行命令: python3 migrate.py --source {targets[0]} --target {current_uid}")
             print("   （--target 必须写成上面【客户端登录态】的 uid，否则数据会并到面板看不到的账号）")
             print("   （源账号 memory 文件按设计保留，重复执行是幂等的，不会重复写入）")
+    return 0
 
 
 def _ask_yes_no(prompt: str) -> bool:
@@ -1016,13 +1106,38 @@ def _backup_db(src: Path, dst: Path) -> bool:
             pass
         return True
     except Exception as e:
-        print(f"  ⚠️  数据库在线备份失败（{e}）")
-        return False
+        print(f"  ⚠️  数据库在线 backup API 失败（{e}），尝试 VACUUM INTO 一致性导出")
     finally:
         if src_conn is not None:
             src_conn.close()
         if dst_conn is not None:
             dst_conn.close()
+
+    # backup API 失败时不能用 shutil.copy2 裸拷主库：未 checkpoint 的 WAL 数据会丢，
+    # 而回滚又会先删 -wal/-shm，等于备份缺数据还毁掉现有 WAL。VACUUM INTO 由 SQLite
+    # 读取含 WAL 的一致视图写出独立库，天然包含未 checkpoint 的已提交数据。
+    return _vacuum_into_db(src, dst)
+
+
+def _vacuum_into_db(src: Path, dst: Path) -> bool:
+    """用 VACUUM INTO 导出含 WAL 数据的一致性独立库；失败清理半文件并返回 False"""
+    conn = None
+    try:
+        # 上一次失败的 backup() 可能在 dst 留下半截库，VACUUM INTO 要求目标不存在
+        for side in (dst, Path(str(dst) + "-wal"), Path(str(dst) + "-shm"),
+                     Path(str(dst) + "-journal")):
+            if side.exists():
+                side.unlink()
+        conn = sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)
+        dest_sql = str(dst).replace("'", "''")
+        conn.execute(f"VACUUM INTO '{dest_sql}'")
+        return dst.exists() and dst.stat().st_size > 0
+    except Exception as e:
+        print(f"  ⚠️  VACUUM INTO 兜底备份失败：{e}")
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def create_backup(target_uid, timestamp, source_uid=""):
@@ -1037,6 +1152,8 @@ def create_backup(target_uid, timestamp, source_uid=""):
     半途失败会**自清理**：没有 meta.json 的备份既不能回滚，又会在 --backups 里
     留下一条永远找不到的记录（与 migrate_session._abort_backup 同一处理）。
     """
+    if not _is_safe_path_component(target_uid):
+        raise RuntimeError(f"target_uid 不是安全的目录成分，拒绝备份/迁移：{target_uid!r}")
     try:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -1068,26 +1185,6 @@ def create_backup(target_uid, timestamp, source_uid=""):
         except OSError as ce:
             print(f"  ⚠️  半成品备份目录未能删除（{ce}）：{backup_path}")
         raise RuntimeError(f"创建备份失败（未改动任何数据）：{e}") from e
-
-
-def _ensure_writable(p: Path):
-    """给文件或目录树补上写权限；失败不影响主流程
-
-    `copy2` / `copytree` 会把源的只读属性一起带到产物上。只读文件在 Windows 上
-    删不掉：备份的半成品清不掉、回滚覆盖不了、临时 fixture 也清不掉。
-    """
-    try:
-        if p.is_dir():
-            for inner in p.rglob("*"):
-                try:
-                    os.chmod(str(inner), inner.stat().st_mode | stat.S_IWRITE)
-                except OSError:
-                    pass
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-        elif p.exists():
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-    except OSError:
-        pass
 
 
 def _copy_tree(src: Path, dst: Path) -> bool:
@@ -1124,14 +1221,14 @@ def _copy_file(src: Path, dst: Path) -> bool:
 def _create_backup_inner(backup_path, backup_tag, target_uid, timestamp, source_uid=""):
     """create_backup 的实际步骤（失败由调用方清理后上抛）"""
     # 备份数据库（必须带 WAL，否则客户端没退出时备份是陈旧快照）
+    if not _is_safe_path_component(target_uid):
+        raise RuntimeError(f"target_uid 含非法路径成分：{target_uid!r}")
     if DB_PATH.exists():
         if _backup_db(DB_PATH, backup_path / "workbuddy.db"):
             print(f"  ✅ 已备份数据库（含 WAL）→ {backup_path / 'workbuddy.db'}")
         else:
-            # 在线备份失败（例如源库被独占锁），退回文件复制，但明确告知风险
-            shutil.copy2(str(DB_PATH), str(backup_path / "workbuddy.db"))
-            print(f"  ⚠️  已退回文件复制备份 → {backup_path / 'workbuddy.db'}")
-            print(f"     （可能不含 WAL 中未落盘的数据，回滚前请确认客户端已完全退出）")
+            # 宁可中止迁移也不留一份缺 WAL 的假备份（回滚删边车后会永久丢数据）
+            raise RuntimeError("数据库备份失败（在线 backup 与 VACUUM INTO 均未成功）")
 
     # 备份 Memory
     mem_file = MEMORY_DIR / f"{target_uid}_memory.md"
@@ -1238,58 +1335,66 @@ def _count_sessions_ro(uid: str) -> int:
             conn.close()
 
 
-def _migrate_sessions_inner(conn, source_uid, target_uid):
-    cur = conn.cursor()
+def _migrate_sessions_tx(cur, source_uid, target_uid) -> int:
+    """事务内纯 DML：把源账号 session 改到目标账号（不 commit、不 checkpoint、不另开连接）。
 
-    # 先 checkpoint WAL（确保读取到最新数据）
-    checkpoint_ok = _wal_checkpoint(cur, "迁移前 ")
-
-    # 统计
+    供单独迁移包装与「Session + 分组同一事务」共享。count==0 时不写库直接返回 0。
+    调用方必须在外层统一 commit / rollback。
+    """
     cur.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (source_uid,))
     count = cur.fetchone()[0]
-
     if count == 0:
-        # 以前这个提前 return 完全不提 checkpoint 失败，用户会以为"确实没东西可迁"，
-        # 而其实上面的统计读到的可能是旧快照
-        if not checkpoint_ok:
-            print("  ⚠️  WAL checkpoint 未完成，上面的统计结果可能不是最新状态")
         print(f"  ⏭️  源账号无 session，跳过")
         return 0
-
-    if not checkpoint_ok:
-        # 读到的可能是旧快照，写下去也可能被客户端的内存缓存覆盖回去。
-        # 必须停下，而不是照常 UPDATE、只在末尾补一句"校验未完成"。
-        raise RuntimeError(
-            "WAL checkpoint 被其他进程占用，无法确认数据库处于一致状态，已中止"
-            "（会话数据未改动）。请关闭两个版本的 WorkBuddy 客户端后重试"
-        )
-
-    # 这里不做「目标账号下是否已有同 id 行」的预检：sessions.id 是 PRIMARY KEY，
-    # 同一行只能有一个 user_id，自连接 src.id = dst.id 永远只匹配同一行，
-    # 条件恒不成立（白跑一次全表 join）。UPDATE 只改 user_id、不动 id，
-    # 主键冲突在这套 schema 下也不可能发生。
-    # 执行迁移
     cur.execute("UPDATE sessions SET user_id = ? WHERE user_id = ?", (target_uid, source_uid))
-    migrated = cur.rowcount
-    conn.commit()
+    return cur.rowcount
 
-    # 迁移后再 checkpoint WAL（确保写入持久化）
-    # （迁移前的 checkpoint 不通过时已经直接中止了，这里只需看迁移后的结果）
-    checkpoint_ok = _wal_checkpoint(cur, "迁移后 ")
 
-    # 验证：另开一只读连接重查（同一连接必然看到自己的写入，不算证据）
+def _verify_sessions_after_commit(migrated, source_uid, target_uid):
+    """commit 成功后的 WAL checkpoint 与另开只读连接复核（只读验证）"""
+    ro_conn = None
+    checkpoint_ok = False
+    try:
+        ro_conn = sqlite3.connect(str(DB_PATH))
+        checkpoint_ok = _wal_checkpoint(ro_conn.cursor(), "迁移后 ")
+    except Exception:
+        checkpoint_ok = False
+    finally:
+        if ro_conn is not None:
+            ro_conn.close()
+
     remaining = _count_sessions_ro(source_uid)
     if remaining > 0:
         print(f"  ⚠️  警告：源账号仍有 {remaining} 个 session 未迁移！")
     elif remaining < 0:
         print(f"  ⚠️  校验未完成：无法以只读方式重新打开数据库确认")
     elif not checkpoint_ok:
-        # checkpoint 没做完的话，这次查询的结果本身也不可信，不能报"验证通过"
         print(f"  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认迁移结果是否已落盘")
-    else:
+    elif migrated > 0:
         print(f"  ✅ 验证通过：源账号 session 已全部迁移")
+    if migrated > 0:
+        print(f"  ✅ 迁移 {migrated} 个 session（{source_uid[:12]}... → {target_uid[:12]}...）")
 
-    print(f"  ✅ 迁移 {migrated} 个 session（{source_uid[:12]}... → {target_uid[:12]}...）")
+
+def _migrate_sessions_inner(conn, source_uid, target_uid):
+    """独立调用 migrate_sessions() 的入口（自行 checkpoint / commit / 复核）"""
+    cur = conn.cursor()
+    checkpoint_ok = _wal_checkpoint(cur, "迁移前 ")
+    cur.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (source_uid,))
+    count = cur.fetchone()[0]
+    if count == 0:
+        if not checkpoint_ok:
+            print("  ⚠️  WAL checkpoint 未完成，上面的统计结果可能不是最新状态")
+        print(f"  ⏭️  源账号无 session，跳过")
+        return 0
+    if not checkpoint_ok:
+        raise RuntimeError(
+            "WAL checkpoint 被其他进程占用，无法确认数据库处于一致状态，已中止"
+            "（会话数据未改动）。请关闭两个版本的 WorkBuddy 客户端后重试"
+        )
+    migrated = _migrate_sessions_tx(cur, source_uid, target_uid)
+    conn.commit()
+    _verify_sessions_after_commit(migrated, source_uid, target_uid)
     return migrated
 
 
@@ -1374,6 +1479,7 @@ def get_space_counts():
     """获取各 user_id 的分组（spaces）数量
 
     旧版本客户端没有 spaces 表，此时返回空字典，调用方按「无分组数据」处理。
+    未删除口径统一为 `deleted_at IS NULL OR deleted_at = -1`（老库可能为 NULL）。
     """
     counts = {}
     if not DB_PATH.exists():
@@ -1387,7 +1493,8 @@ def get_space_counts():
             return counts
         cur.execute(
             "SELECT user_id, COUNT(*) FROM spaces"
-            " WHERE user_id IS NOT NULL AND deleted_at = -1 GROUP BY user_id"
+            " WHERE user_id IS NOT NULL AND (deleted_at IS NULL OR deleted_at = -1)"
+            " GROUP BY user_id"
         )
         for row in cur.fetchall():
             counts[row[0]] = row[1]
@@ -1409,134 +1516,307 @@ def _table_has_column(cur, table, column):
         return False
 
 
+def _migrate_spaces_dml(cur, source_uid, target_uid):
+    """事务内纯 DML：同名合并、存活组改归属、2.5 失效引用兜底（不 commit、不 checkpoint）。
+
+    返回 dict：moved / merged_sessions / merged_groups / fixed_reuse / fixed_clear /
+    merged_items（commit 成功后用于打印的明细）。
+    """
+    now_ms = int(time.time() * 1000)
+    has_folders = bool(cur.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='space_folders'"
+    ).fetchone()) and _table_has_column(cur, "space_folders", "path")
+    has_activity = _table_has_column(cur, "spaces", "last_activity_at")
+
+    pairs = cur.execute(
+        "SELECT s.id, s.name, t.id FROM spaces s JOIN spaces t"
+        " ON s.name = t.name AND s.user_id = ? AND t.user_id = ?"
+        " WHERE (s.deleted_at IS NULL OR s.deleted_at = -1)"
+        "   AND (t.deleted_at IS NULL OR t.deleted_at = -1)",
+        (source_uid, target_uid),
+    ).fetchall()
+
+    merged_sessions = 0
+    merged_groups = 0
+    merged_items = []
+    for src_space, name, dst_space in pairs:
+        # 同事务内 sessions 已先把 user_id 改成 target_uid（未提交本事务内可见），
+        # 独立调用时源会话仍在 source_uid；两者都覆盖，仍排除第三方账号。
+        n = cur.execute(
+            "UPDATE sessions SET space_id = ? WHERE space_id = ?"
+            " AND user_id IN (?, ?)",
+            (dst_space, src_space, source_uid, target_uid),
+        ).rowcount
+        merged_sessions += n
+
+        if has_folders:
+            # 只查 path：国际版 space_folders 没有 type / display_name 列
+            src_paths = [r[0] for r in cur.execute(
+                "SELECT DISTINCT path FROM space_folders WHERE space_id = ?",
+                (src_space,)).fetchall() if r[0] is not None]
+            for path in src_paths:
+                dup = cur.execute(
+                    "SELECT 1 FROM space_folders WHERE space_id = ? AND path = ?",
+                    (dst_space, path),
+                ).fetchone()
+                if dup:
+                    cur.execute(
+                        "DELETE FROM space_folders WHERE space_id = ? AND path = ?",
+                        (src_space, path),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE space_folders SET space_id = ? WHERE space_id = ? AND path = ?",
+                        (dst_space, src_space, path),
+                    )
+
+        if has_activity:
+            cur.execute(
+                "UPDATE spaces SET last_activity_at = ("
+                "  SELECT MAX(v) FROM ("
+                "    SELECT last_activity_at AS v FROM spaces WHERE id = ?"
+                "    UNION SELECT last_activity_at FROM spaces WHERE id = ?))"
+                " WHERE id = ?",
+                (src_space, dst_space, dst_space),
+            )
+
+        cur.execute(
+            "UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ?",
+            (now_ms, now_ms, src_space),
+        )
+        merged_groups += 1
+        merged_items.append((name, src_space, dst_space, n))
+
+    # 2) 其余【存活】分组整体改归属（源已软删的组留在源账号下，不污染目标）
+    moved = cur.execute(
+        "UPDATE spaces SET user_id = ?, updated_at = ? WHERE user_id = ?"
+        " AND (deleted_at IS NULL OR deleted_at = -1)",
+        (target_uid, now_ms, source_uid),
+    ).rowcount
+
+    # 2.5) 一致性兜底：只查本账号存活分组的路径（主/创建 + 带确定性排序的目录关联）
+    fixed_reuse, fixed_clear = 0, 0
+    if _table_has_column(cur, "sessions", "space_id"):
+        sp_path_cols = [c for c in ("primary_folder_path", "create_folder_path")
+                        if _table_has_column(cur, "spaces", c)]
+        order_sql = ("last_activity_at DESC, id ASC" if has_activity else "id ASC")
+        cols_sql = ("id, " + ", ".join(sp_path_cols)) if sp_path_cols else "id"
+        alive_sp = cur.execute(
+            f"SELECT {cols_sql} FROM spaces"
+            " WHERE user_id = ? AND (deleted_at IS NULL OR deleted_at = -1)"
+            f" ORDER BY {order_sql}",
+            (target_uid,),
+        ).fetchall()
+        alive_ids = {r[0] for r in alive_sp}
+
+        folder_map = []
+        if has_folders:
+            folder_order = (
+                " ORDER BY sp.last_activity_at DESC, sf.space_id ASC, sf.path ASC"
+                if has_activity else " ORDER BY sf.space_id ASC, sf.path ASC"
+            )
+            folder_map = cur.execute(
+                "SELECT sf.space_id, sf.path FROM space_folders sf"
+                " JOIN spaces sp ON sp.id = sf.space_id"
+                " WHERE sp.user_id = ? AND (sp.deleted_at IS NULL OR sp.deleted_at = -1)"
+                + folder_order,
+                (target_uid,)).fetchall()
+
+        by_path = {}
+        for row_ in alive_sp:
+            sp_id = row_[0]
+            for val in row_[1:]:
+                np = _norm_fs_path(val)
+                if np and np not in by_path:
+                    by_path[np] = sp_id
+        for sp_id, path_ in folder_map:
+            if sp_id not in alive_ids:
+                continue
+            np = _norm_fs_path(path_)
+            if np and np not in by_path:
+                by_path[np] = sp_id
+
+        mis = cur.execute(
+            "SELECT s.id, s.cwd FROM sessions s"
+            " LEFT JOIN spaces sp ON s.space_id = sp.id"
+            " WHERE s.user_id = ? AND s.space_id IS NOT NULL"
+            " AND (s.deleted_at IS NULL OR s.deleted_at = -1)"
+            " AND (sp.id IS NULL OR sp.user_id IS NULL OR sp.user_id != ?"
+            "      OR (sp.deleted_at IS NOT NULL AND sp.deleted_at != -1))",
+            (target_uid, target_uid),
+        ).fetchall()
+        for sid_, cwd_ in mis:
+            final_sp = by_path.get(_norm_fs_path(cwd_))
+            cur.execute("UPDATE sessions SET space_id = ? WHERE id = ?",
+                        (final_sp, sid_))
+            if final_sp:
+                fixed_reuse += 1
+            else:
+                fixed_clear += 1
+
+    return {"moved": moved, "merged_sessions": merged_sessions,
+            "merged_groups": merged_groups, "fixed_reuse": fixed_reuse,
+            "fixed_clear": fixed_clear, "merged_items": merged_items}
+
+
+def _print_spaces_dml_result(res):
+    """commit 成功后统一打印分组迁移/合并/一致性修复明细（commit 前不打印成功）"""
+    for name, src_space, dst_space, n in res["merged_items"]:
+        print(f"  🔀 同名分组「{name}」: 源 {src_space[:8]}… → 目标 {dst_space[:8]}…"
+              f"（并入 {n} 条会话，源分组软删）")
+    fixed_reuse, fixed_clear = res["fixed_reuse"], res["fixed_clear"]
+    if fixed_reuse or fixed_clear:
+        print(f"  🔧 分组引用一致性修复：{fixed_reuse} 条会话改挂本账号分组、"
+              f"{fixed_clear} 条置空落未分组（原引用失效或属于他人分组）")
+
+
+def _verify_spaces_after_commit(source_uid, target_uid, checkpoint_ok):
+    """只读复核源存活组迁移与目标引用有效性；返回 True（全部通过）或 False"""
+    ro = None
+    try:
+        ro = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
+        left = ro.execute(
+            "SELECT COUNT(*) FROM spaces WHERE user_id = ?"
+            " AND (deleted_at IS NULL OR deleted_at = -1)", (source_uid,)
+        ).fetchone()[0]
+        dangling = ro.execute(
+            "SELECT COUNT(*) FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id"
+            " WHERE s.space_id IS NOT NULL AND s.user_id = ?"
+            " AND (s.deleted_at IS NULL OR s.deleted_at = -1)"
+            " AND (sp.id IS NULL OR sp.user_id IS NULL OR sp.user_id != ?"
+            "      OR (sp.deleted_at IS NOT NULL AND sp.deleted_at != -1))",
+            (target_uid, target_uid),
+        ).fetchone()[0]
+    except Exception:
+        left, dangling = -1, -1
+    finally:
+        if ro is not None:
+            ro.close()
+
+    ok = True
+    if left < 0 or dangling < 0:
+        print("  ⚠️  警告：分组事后复核查询失败（只读连接异常），无法确认分组迁移结果！")
+        ok = False
+    if left > 0:
+        print(f"  ⚠️  警告：源账号仍有 {left} 个存活分组未迁移！")
+        ok = False
+    if left == 0 and dangling == 0 and checkpoint_ok:
+        print("  ✅ 验证通过：源账号存活分组已全部迁移且目标分组引用有效")
+    if not checkpoint_ok:
+        print("  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认分组迁移是否已落盘")
+        ok = False
+    if dangling > 0:
+        print(f"  ⚠️  警告：目标账号仍有 {dangling} 条会话的分组引用无效（指向不存在/软删/他人分组）")
+        ok = False
+    return ok
+
+
+def _db_has_table(conn, table_name):
+    return bool(conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,)).fetchone())
+
+
+_LAST_POST_VERIFY = {"ok": True, "issues": []}
+
+
+def migrate_sessions_and_spaces(source_uid, target_uid):
+    """在【同一连接、同一事务】中原子迁移 Session 与分组（评审 N02）
+
+    任一步异常 → conn.rollback()，Session 与分组的修改一并撤销，不会出现「会话已迁到
+    目标账号、分组仍挂源账号」的半迁移态。返回
+    (migrated_sessions, moved_spaces, merged_groups, merged_space_sessions, fixed_space_refs)。
+    """
+    if not DB_PATH.exists():
+        print(f"  ⏭️  数据库不存在（{DB_PATH.name}），视为无会话与分组可迁")
+        return 0, 0, 0, 0, 0
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    try:
+        cur = conn.cursor()
+        checkpoint_ok = _wal_checkpoint(cur, "迁移前 ")
+        has_sessions = _db_has_table(conn, "sessions")
+        if has_sessions and not checkpoint_ok:
+            raise RuntimeError(
+                "WAL checkpoint 被其他进程占用，无法确认数据库处于一致状态，已中止"
+                "（会话与分组数据未改动）。请关闭两个版本的 WorkBuddy 客户端后重试")
+        migrated = _migrate_sessions_tx(cur, source_uid, target_uid) if has_sessions else 0
+        if _db_has_table(conn, "spaces"):
+            res = _migrate_spaces_dml(cur, source_uid, target_uid)
+        else:
+            print("  ⏭️  当前库没有 spaces 表（旧版本客户端），跳过分组迁移")
+            res = {"moved": 0, "merged_sessions": 0, "merged_groups": 0,
+                   "fixed_reuse": 0, "fixed_clear": 0, "merged_items": []}
+        # 一次性提交：Session 与分组要么全生效、要么全回滚。
+        # commit 之后的 checkpoint/复核/打印全部在内部容错（绝不向外抛异常），
+        # 保证「本函数抛异常」严格等价于「事务未提交且已回滚」（复核问题 3）。
+        conn.commit()
+        _LAST_POST_VERIFY["ok"] = True
+        _LAST_POST_VERIFY["issues"] = []
+        try:
+            _print_spaces_dml_result(res)
+            if migrated > 0:
+                print(f"  ✅ 迁移 {migrated} 个 session（{source_uid[:12]}... → {target_uid[:12]}...）")
+            ck_after = _wal_checkpoint(cur, "迁移后 ")
+            if not ck_after:
+                _LAST_POST_VERIFY["ok"] = False
+                _LAST_POST_VERIFY["issues"].append("WAL checkpoint 未完成")
+            if migrated > 0:
+                remaining = _count_sessions_ro(source_uid)
+                if remaining != 0:
+                    _LAST_POST_VERIFY["ok"] = False
+                    if remaining > 0:
+                        print(f"  ⚠️  警告：源账号仍有 {remaining} 个 session 未迁移！")
+                        _LAST_POST_VERIFY["issues"].append(f"源账号仍有 {remaining} 个 session 未迁移")
+                    else:
+                        print("  ⚠️  警告：源账号剩余 session 数只读复核失败（无法确认是否迁移完整）！")
+                        _LAST_POST_VERIFY["issues"].append("源账号 session 复核读取失败")
+                elif ck_after:
+                    print(f"  ✅ 验证通过：源账号 session 已全部迁移")
+            if _db_has_table(conn, "spaces"):
+                if not _verify_spaces_after_commit(source_uid, target_uid, ck_after):
+                    _LAST_POST_VERIFY["ok"] = False
+                    _LAST_POST_VERIFY["issues"].append("分组事后验证未通过")
+        except Exception as e:
+            _LAST_POST_VERIFY["ok"] = False
+            _LAST_POST_VERIFY["issues"].append(f"提交后校验异常：{e}")
+            print(f"  ⚠️  会话与分组已提交生效，但提交后校验步骤异常：{e}")
+        fixed_refs = res["fixed_reuse"] + res["fixed_clear"]
+        return migrated, res["moved"], res["merged_groups"], res["merged_sessions"], fixed_refs
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def migrate_spaces(source_uid, target_uid):
-    """迁移分组（spaces）归属，并把同名分组合并到目标账号已有那条
+    """独立调用入口：迁移分组归属、合并同名存活组并做一致性兜底。
 
-    为什么必须做（issue #15）：`spaces` 表带 `user_id`，只改 `sessions.user_id`
-    的话，左侧会话仍能按 `sessions.space_id` 关联渲染出来，但「新建任务 → 选择
-    分组」这类按 `spaces.user_id` 过滤的入口看不到迁移过来的分组名。
-
-    同名冲突：源与目标都叫「xxx」且分属两个账号时（常见于同一项目在两个账号下
-    各建过一次分组），不能直接改 user_id —— 会留下两个同名分组。做法是把源分组
-    下的会话 `space_id` 改指目标分组、`space_folders` 路径并入目标、源分组软删
-    （`deleted_at` 哨兵 -1 = 未删除，写入毫秒时间戳表示已删除）。
-
-    `sessions.space_id` 平时不需要改：它指向 `spaces.id`，分组换了主人会话自然
-    跟着走；只有同名合并这一步才需要改。
-
-    返回 (改写归属的 space 行数, 合并进目标分组的会话数)。
+    返回 (改写归属的存活 space 行数, 并入会话数, 被合并软删的分组数, 一致性修复引用数)。
+    主流程 migrate() 使用 migrate_sessions_and_spaces() 保证 Session+分组原子性。
     """
     if not DB_PATH.exists():
         print(f"  ⏭️  数据库不存在（{DB_PATH.name}），视为无分组可迁")
-        return 0, 0
-
+        return 0, 0, 0, 0
     conn = sqlite3.connect(str(DB_PATH))
     try:
         cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='spaces'")
-        if not cur.fetchone():
+        if not _db_has_table(conn, "spaces"):
             print("  ⏭️  当前库没有 spaces 表（旧版本客户端），跳过分组迁移")
-            return 0, 0
-
+            return 0, 0, 0, 0
         if not _wal_checkpoint(cur, "分组迁移前 "):
             raise RuntimeError("WAL checkpoint 被其他进程占用，无法确认数据库处于一致状态，已中止")
-
-        has_folders = bool(cur.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='space_folders'"
-        ).fetchone())
-        has_activity = _table_has_column(cur, "spaces", "last_activity_at")
-        now_ms = int(time.time() * 1000)
-
-        # 1) 同名冲突：源账号与目标账号存在同名（未软删）分组
-        pairs = cur.execute(
-            "SELECT s.id, s.name, t.id FROM spaces s JOIN spaces t"
-            " ON s.name = t.name AND s.user_id = ? AND t.user_id = ?"
-            " WHERE s.deleted_at = -1 AND t.deleted_at = -1",
-            (source_uid, target_uid),
-        ).fetchall()
-
-        merged_sessions = 0
-        for src_space, name, dst_space in pairs:
-            n = cur.execute(
-                "UPDATE sessions SET space_id = ? WHERE space_id = ?",
-                (dst_space, src_space),
-            ).rowcount
-            merged_sessions += n
-
-            if has_folders:
-                # 目标分组已有同 path 就直接删源行，否则改挂到目标分组；
-                # 不能无条件 UPDATE —— space_folders 未必有唯一约束，会插出重复行
-                for path, sort_order, ftype, display_name in cur.execute(
-                    "SELECT path, sort_order, type, display_name FROM space_folders"
-                    " WHERE space_id = ?", (src_space,)
-                ).fetchall():
-                    dup = cur.execute(
-                        "SELECT 1 FROM space_folders WHERE space_id = ? AND path = ?",
-                        (dst_space, path),
-                    ).fetchone()
-                    if dup:
-                        cur.execute(
-                            "DELETE FROM space_folders WHERE space_id = ? AND path = ?",
-                            (src_space, path),
-                        )
-                    else:
-                        cur.execute(
-                            "UPDATE space_folders SET space_id = ? WHERE space_id = ? AND path = ?",
-                            (dst_space, src_space, path),
-                        )
-
-            if has_activity:
-                cur.execute(
-                    "UPDATE spaces SET last_activity_at = ("
-                    "  SELECT MAX(v) FROM ("
-                    "    SELECT last_activity_at AS v FROM spaces WHERE id = ?"
-                    "    UNION SELECT last_activity_at FROM spaces WHERE id = ?))"
-                    " WHERE id = ?",
-                    (src_space, dst_space, dst_space),
-                )
-
-            cur.execute(
-                "UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ?",
-                (now_ms, now_ms, src_space),
-            )
-            print(f"  🔀 同名分组「{name}」: 源 {src_space[:8]}… → 目标 {dst_space[:8]}…"
-                  f"（并入 {n} 条会话，源分组软删）")
-
-        # 2) 其余分组整体改归属
-        moved = cur.execute(
-            "UPDATE spaces SET user_id = ?, updated_at = ? WHERE user_id = ?",
-            (target_uid, now_ms, source_uid),
-        ).rowcount
+        res = _migrate_spaces_dml(cur, source_uid, target_uid)
         conn.commit()
-
-        if not _wal_checkpoint(cur, "分组迁移后 "):
-            print("  ⚠️  校验未完成：WAL checkpoint 被锁占用，无法确认分组迁移是否已落盘")
-
-        # 3) 用另开的只读连接复核（同一连接必然看到自己的写入，不能作证据）
-        ro = None
-        try:
-            ro = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
-            left = ro.execute(
-                "SELECT COUNT(*) FROM spaces WHERE user_id = ?", (source_uid,)
-            ).fetchone()[0]
-            dangling = ro.execute(
-                "SELECT COUNT(*) FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id"
-                " WHERE s.space_id IS NOT NULL AND sp.id IS NULL"
-            ).fetchone()[0]
-        except Exception:
-            left, dangling = -1, -1
-        finally:
-            if ro is not None:
-                ro.close()
-
-        if left > 0:
-            print(f"  ⚠️  警告：源账号仍有 {left} 个分组未迁移！")
-        elif left == 0:
-            print("  ✅ 验证通过：源账号分组已全部迁移")
-        if dangling > 0:
-            print(f"  ⚠️  警告：{dangling} 条会话的 space_id 指向不存在的分组（迁移前就存在）")
-
-        return moved, merged_sessions
+        _print_spaces_dml_result(res)
+        ck_after = _wal_checkpoint(cur, "分组迁移后 ")
+        if not _verify_spaces_after_commit(source_uid, target_uid, ck_after):
+            _LAST_POST_VERIFY["ok"] = False
+        return (res["moved"], res["merged_sessions"], res["merged_groups"],
+                res["fixed_reuse"] + res["fixed_clear"])
     finally:
         conn.close()
 
@@ -1812,6 +2092,10 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         print("   也可使用 --target <USER_ID> 手动指定目标账号")
         sys.exit(1)
 
+    if not _is_safe_path_component(source_uid) or not _is_safe_path_component(target_uid):
+        print("❌ 源/目标账号标识含非法路径成分，已中止（不能参与目录拼接）")
+        sys.exit(1)
+
     if source_uid == target_uid:
         print("❌ 源账号和目标账号相同，无需迁移")
         sys.exit(1)
@@ -1875,7 +2159,8 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         # 退出码 3 = 无数据可迁、未做任何改动。以前返回 0，自动化会把
         # 「没东西可迁」误判成「迁移成功」（见 README「退出码」）。
         print("\n  退出码 3 = 无数据可迁，本次未做任何改动")
-        sys.exit(3)
+        # 用返回值传递「无数据可迁」而不是 sys.exit(3)，避免进程内调用/向导被 SystemExit 打断（F-55）
+        return 3
 
     # 确认
     if not skip_confirm:
@@ -1911,23 +2196,28 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     }
 
     try:
-        print("\n  [Session 迁移]")
-        migrated_sessions = migrate_sessions(source_uid, target_uid)
+        print("\n  [Session 与分组迁移（同一事务原子提交）]")
+        (migrated_sessions, migrated_spaces, merged_space_groups,
+         merged_space_sessions, fixed_space_refs) = migrate_sessions_and_spaces(
+            source_uid, target_uid)
+    except Exception as e:
+        # migrate_sessions_and_spaces 只在未提交且已 conn.rollback() 时才向外抛异常
+        print(f"\n❌ 会话与分组迁移失败：{e}")
+        print(f"   会话与分组的修改已在同一事务中回滚（数据库会话与分组均未改动）。")
+        print(f"   备份仍保留可用于恢复文件：python3 migrate.py --rollback {backup_tag} --yes")
+        raise
 
-        print("\n  [分组（spaces）迁移]")
-        migrated_spaces, merged_space_sessions = migrate_spaces(source_uid, target_uid)
-
+    try:
         print("\n  [Memory 迁移]")
         migrate_memory(source_uid, target_uid)
 
         print("\n  [Connector 迁移]")
         migrate_connectors(source_uid, target_uid)
     except Exception as e:
-        # 迁移是分步提交的（Session 先 commit），异常必须给出可操作的回滚指引，
-        # 而不是让用户对着 traceback 猜发生了什么
-        print(f"\n❌ 迁移中断：{e}")
-        print(f"   Session / 分组迁移可能已经生效。回滚命令：")
-        print(f"   python3 migrate.py --rollback {backup_tag} --yes")
+        # 此时会话与分组事务早已独立 commit 生效，绝不能谎称「会话与分组已回滚」
+        print(f"\n❌ Memory / Connector 迁移中断：{e}")
+        print(f"   注意：前面的会话与分组迁移已提交生效、未回滚！")
+        print(f"   如需一并撤销数据库改动，请立即执行：python3 migrate.py --rollback {backup_tag} --yes")
         raise
 
     # 实际有没有东西落到目标账号（用于判断是否白跑一趟、以及收尾文案是否诚实）
@@ -1946,7 +2236,11 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         for _f in ("mcp.json", "connector-states.json")
     )
 
-    if migrated_sessions == 0 and migrated_spaces == 0 and not memory_done and not connectors_done:
+    # 同名合并即使只涉及空分组（moved=0、merged_sessions=0）也已软删源组、并入文件夹、
+    # 改了目标活动时间 —— merged_space_groups 必须计入「有无改动」（评审 N01）。
+    if (migrated_sessions == 0 and migrated_spaces == 0 and merged_space_groups == 0
+            and merged_space_sessions == 0 and fixed_space_refs == 0
+            and not memory_done and not connectors_done):
         # 备份目录已经建了但什么都没迁：留着会在备份列表里出现一个空备份
         empty_bp = BACKUP_DIR / backup_tag
         if empty_bp.exists():
@@ -1963,7 +2257,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         print("     可能是源账号确实没有数据，也可能是源里的内容目标已经有了（合并后无新增）")
         # 与上面「源账号无任何数据」同一口径：什么都没迁就不能返回 0
         print("  退出码 3 = 无数据可迁，本次未做任何改动")
-        sys.exit(3)
+        return 3
 
     print("\n  [云端通道映射（edge-sync）]")
     if reset_mapping:
@@ -2011,6 +2305,16 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
         if src_mcp.exists() and not tgt_mcp.exists():
             print("  ⚠️  源账号有 mcp.json，目标账号没有 —— Connector 合并可能被跳过，请回看 Phase 3 输出")
 
+    # 事后验证结果收口（评审 K09）：已提交但验证未通过绝不能报「迁移完成」退 0。
+    # 注意此时事务已提交生效，不能谎称已回滚，明确告知回滚命令并退出码 1。
+    if not _LAST_POST_VERIFY.get("ok", True):
+        print("\n❌ 会话与分组已提交生效，但提交后验证未完全通过：")
+        for _iss in _LAST_POST_VERIFY.get("issues", []):
+            print(f"   · {_iss}")
+        print("   数据库修改【已提交、未回滚】。请检查上方警告，或执行回滚撤销：")
+        print(f"   python3 migrate.py --rollback {backup_tag} --yes")
+        sys.exit(1)
+
     # Phase 5: 收尾
     print("\n" + "=" * 70)
     print("迁移完成！")
@@ -2019,7 +2323,8 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     # 按实际结果打印：以前无论有没有跳过都写 "memory + connectors"，容易被误读成都成功了
     print(
         f"  🔄 已迁移: {migrated_sessions} sessions"
-        f" + {migrated_spaces} 分组（同名合并 {merged_space_sessions} 条会话）"
+        f" + {migrated_spaces} 分组（同名合并 {merged_space_groups} 个分组 / {merged_space_sessions} 条会话"
+        f"{'，另修复 ' + str(fixed_space_refs) + ' 条分组引用' if fixed_space_refs else ''}）"
         f" + memory{'（已迁移）' if memory_done else '（跳过：无内容或内容与目标一致）'}"
         f" + connectors{'（已迁移）' if connectors_done else '（跳过：无内容或已被跳过）'}"
         f"{' + 云端通道映射已重置' if reset_mapping else ''}"
@@ -2027,6 +2332,7 @@ def migrate(source_uid, target_uid=None, skip_confirm=False, target_is_manual=Fa
     print(f"\n  ⚠️  请重启 WorkBuddy 客户端让变更生效！")
     print(f"  📁 备份位置: {BACKUP_DIR / backup_tag}")
     print(f"  🔙 回滚命令: python3 migrate.py --rollback {backup_tag}")
+    return 0
 
 
 def rollback(backup_tag, skip_confirm=False):
@@ -2087,6 +2393,12 @@ def rollback(backup_tag, skip_confirm=False):
             # 缺 meta.json 就无法确定目标账号，Memory / Connectors 会被跳过（见下）
             print(f"  ℹ️  备份缺少 meta.json（目录名里的目标账号前缀是 {parts[-1]}，仅用于识别备份）")
             print("     没有 meta.json 就无法确定目标账号，Memory / Connectors 将被跳过")
+
+    if target_uid and not _is_safe_path_component(target_uid):
+        # 放在确认与覆盖主库【之前】：meta.json 可被手改，绝对路径 / ../ 一旦
+        # 参与 CONNECTORS_DIR / BACKUP_DIR 拼接就会越界触发 rmtree
+        print(f"❌ meta.json 中的 target_uid 含非法路径成分，拒绝回滚：{target_uid!r}")
+        sys.exit(1)
 
     if not target_uid:
         # meta.json 缺失 / 损坏 / 没有 target_uid 三种情况统一在这里说明，且放在
@@ -2312,7 +2624,8 @@ def interactive_migrate(skip_edition_prompt=False, skip_confirm=False,
 
     if len(all_uids) <= 1:
         print("⚠️  只发现一个账号，无需迁移。")
-        return
+        print("   退出码 3 = 未做任何改动")
+        sys.exit(3)
 
     # 显示所有账号
     def format_uid(uid):
@@ -2389,25 +2702,26 @@ def interactive_migrate(skip_edition_prompt=False, skip_confirm=False,
         print(f"\n  源账号:   {source_uid[:20]}... ({session_counts.get(source_uid, 0)} sessions)")
         print(f"  目标账号: {target_uid[:20]}... ({session_counts.get(target_uid, 0)} sessions)")
         print()
-        try:
-            migrate(source_uid, target_uid=target_uid, target_is_manual=True,
-                    skip_confirm=skip_confirm, reset_mapping=not keep_cloud_mapping)
-            if restart and not _STATE["cancelled"]:
-                # 取消后不能重启：用户明确什么都没做，客户端却被拉起来
-                restart_client()
-            return
-        except SystemExit as e:
-            # migrate() 用 sys.exit 表示中止：`3` = 无数据可迁（或合并后无新增），
-            # `1` = 出错。以前 SystemExit 直接穿透向导：用户在向导里挑了个空的源
-            # 账号就被踢出进程，而向导本来正好能让他换个源再试一次。
-            if e.code != 3 or len(other_uids) < 2:
-                raise
-            if not _ask_yes_no("  换一个源账号重试？(y/N): "):
-                raise
+        rc = migrate(source_uid, target_uid=target_uid, target_is_manual=True,
+                     skip_confirm=skip_confirm, reset_mapping=not keep_cloud_mapping)
+        # F-55：migrate() 用返回值报告「3 = 无数据可迁/合并无新增」，向导据此提供换源重试，
+        # 不再依赖捕获 SystemExit；外部 CLI 退出码保持不变。
+        if rc == 3:
+            if len(other_uids) < 2 or not _ask_yes_no("  换一个源账号重试？(y/N): "):
+                sys.exit(3)
             nxt = _pick_source_uid(other_uids, session_counts)
             if nxt is None:
                 return
             source_uid = nxt
+            continue
+        if _STATE["cancelled"]:
+            return
+        if rc:
+            sys.exit(rc)
+        if restart:
+            # 取消后不能重启：用户明确什么都没做，客户端却被拉起来
+            restart_client()
+        return
 
 
 def _pick_source_uid(other_uids, session_counts):
@@ -2712,11 +3026,30 @@ def restore_tasks(target_session_id=None, skip_confirm=False):
             _STATE["cancelled"] = True
             return
 
+    # 路径安全（评审 N04）：current_session_id 来自参数或环境，会拼进 TASKS_DIR / id
+    # 做 mkdir / 写文件；非法成分（../、绝对路径、分隔符）直接拒绝执行。
+    if not _is_safe_path_component(current_session_id):
+        print(f"❌ 目标 session ID 含非法路径成分，已拒绝恢复任务：{current_session_id!r}")
+        _STATE["cancelled"] = True
+        sys.exit(1)
+
     # 执行恢复：将任务写入当前 session 的 tasks 目录
     print(f"\n  当前 session: {current_session_id}")
 
     # 将任务写入当前 session 的 tasks 目录（tasks/ 可能还不存在）
+    # 同时校验目录链接（评审 K04 / S-A#4）：若 tasks/<sid> 是指向外部或其他会话目录的
+    # symlink / junction，mkdir 与写文件会落到真实目标之外，必须拒绝跟随。
     current_tasks_dir = TASKS_DIR / current_session_id
+    try:
+        _tasks_base = TASKS_DIR.resolve()
+        if _is_link_or_reparse(current_tasks_dir):
+            raise RuntimeError(f"目标任务目录是符号链接/目录联接，拒绝跟随写入：{current_tasks_dir}")
+        if current_tasks_dir.resolve().parent != _tasks_base:
+            raise RuntimeError(f"目标任务目录解析后不在 tasks 根直接子级：{current_tasks_dir}")
+    except (RuntimeError, OSError) as e:
+        print(f"❌ 任务目录路径安全检查未通过，已拒绝恢复：{e}")
+        _STATE["cancelled"] = True
+        sys.exit(1)
     if not current_tasks_dir.exists():
         current_tasks_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2881,9 +3214,11 @@ def _run_migrate(args):
     提示 + 一整段 traceback。）
     """
     if args.source:
-        migrate(args.source, target_uid=args.target, skip_confirm=args.yes,
-                target_is_manual=args.target is not None,
-                reset_mapping=not args.keep_cloud_mapping)
+        rc = migrate(args.source, target_uid=args.target, skip_confirm=args.yes,
+                     target_is_manual=args.target is not None,
+                     reset_mapping=not args.keep_cloud_mapping)
+        if rc and not _STATE["cancelled"]:
+            sys.exit(rc)
     else:
         # --dir 已显式指定数据目录，再问版本会把 --dir 悄悄覆盖掉
         interactive_migrate(
@@ -2968,6 +3303,8 @@ def _main():
         # 双版本同装且用户没指定版本：先摆事实，再按默认（国内版）继续
         dual_edition_notice()
 
+    _guard_test_dir(WORKBUDDY_DIR)
+
     # 互斥参数检查：--rollback 与其它动作参数同给时，以前会被静默丢掉
     if args.rollback and (args.source or args.target or args.restore_tasks
                           or args.session or args.generate_commands
@@ -3008,6 +3345,12 @@ def _main():
         print("   （它只用于指定「恢复哪个 session 的任务」，其它路径不看这个参数）")
         print("     python3 migrate.py --restore-tasks --session <SESSION_ID>")
         sys.exit(1)
+    # 路径安全底线：uid 会参与目录拼接与 rmtree，含 .. / 分隔符 / 绝对路径的
+    # 必须在任何文件操作之前拒绝（不能靠 --yes 跳过，与 UUID 格式警告是两回事）
+    for _label, _u in (("--target", args.target), ("--source", args.source)):
+        if _u and not _is_safe_path_component(_u):
+            print(f"❌ {_label} 含非法路径成分（不能含路径分隔符、盘符、.. 或空白边缘）：{_u!r}")
+            sys.exit(1)
     if args.target and not _looks_like_uid(args.target):
         print(f"⚠️  --target 不像一个 WorkBuddy user_id（应为 UUID 形态）：{args.target}")
         print("   拼错会把全部 session 改到不存在的账号下，请确认；可用 --rollback 回滚。")
@@ -3035,7 +3378,7 @@ def _main():
                   "完成后建议重启客户端让任务列表刷新。")
 
     if args.diagnose:
-        diagnose()
+        sys.exit(diagnose())
     elif args.rollback:
         if not rollback(args.rollback, skip_confirm=args.yes):
             # 用户取消：非零退出，自动化才能区分「取消」与「回滚成功」

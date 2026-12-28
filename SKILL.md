@@ -63,6 +63,9 @@ python3 scripts/migrate_session.py --mode copy     # 迁移后保留源（默认
 python3 scripts/migrate_session.py --dry-run       # 只预览不写盘
 python3 scripts/migrate_session.py --backups       # 查看可回滚的备份
 python3 scripts/migrate_session.py --rollback <TAG>
+python3 scripts/migrate_session.py --repair-spaces # 修复旧版迁移遗留的悬空分组引用
+                                                   # （对话能搜到、能继续，但分组/最近里不显示）
+                                                   # 可选 domestic/intl/both，默认 both
 ```
 
 > ⚠️ `migrate.py` 的 `--source` 迁移与 `--rollback` **同样会检测客户端进程并拒绝执行**
@@ -84,7 +87,7 @@ python3 scripts/migrate_session.py --rollback <TAG>
 | `0` | 成功 | 三个脚本 |
 | `1` | 参数错误 / 用户取消 / 业务性中止（备份失败、标签不合法、被占用等） | 三个脚本 |
 | `2` | 被「客户端仍在运行」守卫拦下（非终端，或终端里回答了否） | 三个脚本 |
-| `3` | **未做改动**：源账号没有数据，或源有数据但与目标完全重合、合并无新增；`migrate_project.py` 则是「没有需要导入的会话」 | `migrate.py` / `migrate_project.py` |
+| `3` | **未做改动**：源账号没有数据（含分组一致性修复也无发生），或源有数据但与目标完全重合、合并无新增（含 `migrate.py --diagnose` / 向导只发现一个账号）；`migrate_project.py` 则是「没有需要导入的会话」 | `migrate.py` / `migrate_project.py` |
 
 `3` 不是新故障 —— v1.6.1 之前这情况返回 `0`，长期被当成"成功"。
 
@@ -556,7 +559,7 @@ bash scripts/force-relogin.sh --restore  # 回滚（当前登录态先另存为 
 | 数据 | 位置 | 迁移 | 说明 |
 |:---|:---|:---:|:---|
 | Session 对话记录 | `workbuddy.db` sessions 表 | ✅ | `UPDATE user_id` |
-| **分组（spaces）** | `workbuddy.db` spaces 表（+ `space_folders`） | ✅ **v1.8.0 起** | 不迁的话左侧会话能看到（按 `sessions.space_id` 关联），但「新建任务 → 选择分组」这类按 `spaces.user_id` 过滤的入口看不到分组名（issue #15）。同名分组会合并到目标账号那条，源分组软删 |
+| **分组（spaces）** | `workbuddy.db` spaces 表（+ `space_folders`） | ✅ **v1.8.0 起** | 不迁的话左侧会话能看到（按 `sessions.space_id` 关联），但「新建任务 → 选择分组」这类按 `spaces.user_id` 过滤的入口看不到分组名（issue #15）。同名分组会合并到目标账号那条，源分组软删。另有一致性兜底：迁移后仍挂在不存在/软删/他人分组上的会话按 cwd 改挂本账号分组或置空 |
 | 长期记忆 | `memory/{uid}_memory.md` | ✅ | 追加去重合并 |
 | MCP 连接器 | `connectors/{uid}/mcp.json` | ✅ | JSON 深度合并 |
 | **云端通道映射** | `edge-sync-mapping*.db` 的 `msg_channel` | ✅ **v1.6.3 起自动处理** | 不清理的话，对话在云端仍挂在**旧账号**的通道下，EdgeSync 认为"已同步过"不会重传 → 本机看得到，**换台设备登录新账号看不到** |
@@ -567,6 +570,12 @@ bash scripts/force-relogin.sh --restore  # 回滚（当前登录态先另存为 
 | storage/user-\<uid\>* | `storage/` | ❌ | 客户端 UI 偏好等，按 uid 分目录，未迁移 |
 
 > `todos/` 与 `tasks/` 没有账号隔离，所以「迁移后左侧任务面板看不到任务」这类问题通常不是迁移造成的，而是新版客户端 `/todos` 只读当前 session 的内存数据（见「Phase 6：历史任务恢复」）。
+
+> **跨版本单对话迁移的分组归属（`migrate_session.py`）**：两个版本的 `spaces` 表各自独立，同一项目在两版里是两条 id 不同的记录。只改写 `sessions.user_id` 的话，`space_id` 仍指向源版本的分组，目标库里没有这个 id → 对话**能搜到、正文正常、能继续，但「分组」和「最近」里都不显示**（侧栏按分组渲染，搜索/继续按 id 直查）。现在跨版本迁移与同版本跨账号 move/copy 都会把 `space_id` 重映射到目标账号名下按路径/名称匹配的存活分组；没有对应分组时把源分组复制为**存活状态**（`deleted_at=-1`，即使源分组已软删）的分组，`user_id` 改写、`space_folders` 按列交集复制；源分组本就悬空时置空落在未分组。回滚：跨版本精确回滚（非 `--full` 且目标原行成功删除/还原）会删除本次复制的分组（有其他会话引用或归属已变更时不强删）并还原拨快的分组活动时间；`--full` 与项目导入回滚走整库快照一并还原。旧版脚本迁过或历史遗留失效引用的对话用 `--repair-spaces [domestic|intl|both]` 修复（修复前自动整库快照 + 变更日志，落在 `migrate_backups/repair_spaces/<TAG>/`）；修复备份同样会被 `--backups` 列出，并可直接用 `--rollback <TAG>` 整库快照回滚（回滚修复快照前会先只读校验 `snapshot.db` 完整性与 `sessions` 表，并为当前库另存 `prefull_rollback.db` 保护快照再原子替换）。退出码约定：默认 `both` 时无 `workbuddy.db` 的版本视为未登录跳过；显式指定单版本无库、缺 `sessions` 表、库损坏/读取失败（含 dry-run 下任一版本失败）、快照失败或写库失败均返回非零。提交后收尾校验失败会明确提示「已提交生效、可用 `--rollback <TAG>` 撤销」而绝不谎报已回滚。另：源会话缺主 `.jsonl` 时单对话迁移拒绝覆盖目标已有正文；move 回滚若实查源库仍存在该会话行则不动源侧数据。
+
+> **分组公共模块（`scripts/spaces_common.py`）**：三脚本共享 `_norm_fs_path`、`SpaceIndex`、`_has_space_table`、`_space_table_cols`、`_space_alive`、`_resolve_local_device_id` 等公共实现（单一事实源，`spaces_common.py` 仅依赖标准库），不再各维护一份平行实现。名称兜底只在「请求方有有效路径且候选同名组无已知目录路径」时启用，零路径不盲挂同名组。
+
+> **跨设备项目导入（`migrate_project.py`）同理**：导出时把会话本人引用的 `spaces`/`space_folders` 写入附加成员 `spaces.json`（只收属于会话 `user_id` 的分组）。导入时把 `space_id` 重映射到本机账号名下的**存活**分组——优先按传入顺序（`new_cwd` 在最前）匹配已有分组（覆盖导入优先保留本地行已有的合法分组，本地失效才改挂）；无匹配则把包内源分组**复活/复制为存活状态**（`deleted_at=-1`，主目录与创建目录改为 `new_cwd`；子目录是否忽略大小写按**源路径形态**（盘符 `X:/` 或 UNC）判断，保留子目录大小写，含 `..` 脏目录丢弃）；`device_id` 取本机标识（优先读数据根 `device-id`/`device-id.machine` 文件——真实国内/国际版客户端均已实测存在且与库内 `spaces.device_id` 100% 一致，否则取表内计数最多合法 UUID 或生成稳定 UUID5）。`spaces.json` 损坏或字段类型不对只降级忽略，不中止会话导入。缺正文保护按冲突 `action` 过滤：`overwrite` 缺正文与 `insert` 但本地磁盘已有该会话正文时拒绝（防 `stash` 移走本地孤儿正文），`--on-conflict skip` 正常跳过不报失败。回滚走整库快照，`spaces` 改动一并还原。
 
 ## 安全规则
 
@@ -746,9 +755,10 @@ UUID 判定、Memory 重复迁移、fixture 下不读真实 storage.json、sqlit
 2. **进程检测有三份实现**（`migrate.py` 完整 / `migrate_session.py` 薄委托 /
    `migrate_project.py` 独立一份带自排除）。计划后续抽独立模块统一收口，
    改检测逻辑时三处都要看。
-3. **`migrate_project.py` 的沙箱 shim 剥离在模块级**（带 `_WB_PROJECT_MIGRATE_REEXEC`
-   重入保护），另两个脚本在 `__main__`。这也是它"被 import 时进程会被替换"的原因，
-   所以进程检测的自排除逻辑无法在测试进程内直接单测。
+3. **三个脚本的沙箱 shim 剥离现已统一在 `__main__` 调用**：三个脚本都是 `_strip_sandbox_shim()`
+   函数（剥离 `PYTHONPATH` 后，POSIX 用 `os.execv`、Windows 用 `subprocess.call` 重开自身并透传
+   子进程真实退出码——避免 Windows `os.execv` 拆散含空格路径/参数且父进程提前退 0），仅在作为脚本
+   直接运行时调用；被 `import` 时不再替换宿主进程（可在测试进程内直接 import 单测）。
 4. **`tests/run_tests.py` 的 `[17]` 用独占句柄制造写入失败**：Windows 走
    `CreateFileW(share=0)`，POSIX 走"父目录不可写"，后者在 root 容器里失效
    （root 绕过权限位）——本套件只保证 Windows 实测。

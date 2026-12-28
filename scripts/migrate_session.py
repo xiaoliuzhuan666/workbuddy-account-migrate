@@ -26,6 +26,9 @@ WorkBuddy 单对话跨版本迁移工具（国内版 ⇄ 国际版）
   python3 scripts/migrate_session.py --from domestic --to intl --session-id <ID> --dry-run
   python3 scripts/migrate_session.py --backups                        # 列出备份
   python3 scripts/migrate_session.py --rollback <TAG>                 # 回滚
+  python3 scripts/migrate_session.py --repair-spaces                  # 修复旧版迁移遗留的
+                                                                      # 悬空分组引用（对话能搜到
+                                                                      # 但分组/最近里不显示）
 
 环境变量:
   WORKBUDDY_MIGRATE_HOME   覆盖 home 目录（测试用，指向临时 fixture）
@@ -42,12 +45,13 @@ import io
 import json
 import ntpath
 import os
+import tempfile
 import platform
 import posixpath
 import re
 import shutil
 import sqlite3
-import stat
+import subprocess
 import sys
 import unicodedata
 import uuid
@@ -333,10 +337,17 @@ class EditionPaths:
                 setattr(legacy, k, v)
 
 
+def _guard_test_home(root: Path) -> None:
+    """委托 spaces_common.guard_test_home（测试结构性 home 防呆，三脚本共用）"""
+    from spaces_common import guard_test_home
+    guard_test_home(root)
+
+
 def resolve_edition(name: str, home: Optional[Path] = None) -> EditionPaths:
     """解析某个版本的数据目录"""
-    home = home or resolve_home()
+    home = Path(home).expanduser().resolve() if home is not None else resolve_home()
     root = home / EDITION_DIR[name]
+    _guard_test_home(root)
     return EditionPaths(
         name=name,
         root=root,
@@ -706,22 +717,6 @@ def copy_tree(src: Path, dst: Path) -> bool:
         return False
 
 
-def _ensure_writable(p: Path):
-    """给文件或目录树补上写权限；失败不影响主流程"""
-    try:
-        if p.is_dir():
-            for inner in p.rglob("*"):
-                try:
-                    os.chmod(str(inner), inner.stat().st_mode | stat.S_IWRITE)
-                except OSError:
-                    pass
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-        elif p.exists():
-            os.chmod(str(p), p.stat().st_mode | stat.S_IWRITE)
-    except OSError:
-        pass
-
-
 def remove_path(p: Path, quiet: bool = False) -> bool:
     """删除文件或目录；不存在返回 True；被占用等 OSError 返回 False
 
@@ -733,7 +728,14 @@ def remove_path(p: Path, quiet: bool = False) -> bool:
     而调用方还照样打印 ✅。现在失败会如实上报，由调用方决定是否只提示。
     """
     def _unlink():
-        if p.is_dir():
+        # 先判链接/reparse point：只删链接本身（junction 用 rmdir 仅移除目录项），
+        # 绝不 shutil.rmtree 进入目标目录删外部内容（评审 K04 纵深防御）
+        if _is_link_or_reparse(p):
+            if os.path.islink(str(p)):
+                os.unlink(str(p))
+            else:
+                os.rmdir(str(p))
+        elif p.is_dir():
             shutil.rmtree(str(p))
         elif p.exists():
             p.unlink()
@@ -781,10 +783,14 @@ def _strip_sandbox_shim():
     以前只有整账号脚本会剥离，单对话脚本在会话内运行仍会崩。
 
     只在 `__main__` 里调用（不是 main() 内部）：测试会进程内直接调 main()，
-    在这里 re-exec 会把整个测试进程换掉。
+    在这里重开会把整个测试进程换掉。
+    Windows 下用 subprocess.call 透传退出码（execv 拆散含空格路径且吞退出码），POSIX 用 execv。
     """
     if os.environ.pop("PYTHONPATH", None) is not None:
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        args = [sys.executable] + sys.argv
+        if os.name == "nt":
+            sys.exit(subprocess.call(args))
+        os.execv(sys.executable, args)
 
 
 def safe_copy(src: Path, dst: Path) -> bool:
@@ -880,7 +886,8 @@ def collect_info(ep: EditionPaths, row: dict, deep=True) -> SessionInfo:
         file_size=sum(path_size(f) for f in files if f.exists()),
         # tasks_dir 是必填字段、恒为真，原来的 `if ep.tasks_dir else False`
         # 里的 else 分支永远走不到（纯噪音），直接判目录在不在即可
-        has_tasks=(ep.tasks_dir / sid).is_dir(),
+        has_tasks=(_safe_task_path(ep.tasks_dir, sid).is_dir()
+                   if _is_safe_id_component(sid) else False),
     )
 
     # usage
@@ -1095,23 +1102,6 @@ def snapshot_db(src: Path, dst: Path):
             d.close()
 
 
-def _remove_db_sidecars(db_path: Path) -> bool:
-    """删除数据库的 -wal / -shm 边车文件（整库恢复/回滚前必须清理）
-
-    返回是否全部清理成功：删不掉（客户端仍持有句柄）时必须让调用方知道，
-    否则"清理失败但照样覆盖主库"等于没清理 —— SQLite 下次打开会把与新主库
-    不匹配的旧 WAL 重放上去，整库回滚可能无效甚至数据错乱。
-
-    复用 migrate.py 的实现：这段逻辑以前在这里抄了一份，migrate.py 修了
-    「返回 bool + 失败中止」而这边没同步（典型的双份漂移）。
-    拿不到 migrate.py 时返回 False → 调用方中止，绝不"清理失败照样覆盖主库"。
-    """
-    if legacy is None or not hasattr(legacy, "_remove_db_sidecars"):
-        print("  ⚠️  未找到 scripts/migrate.py，无法清理 -wal / -shm")
-        return False
-    return legacy._remove_db_sidecars(db_path)
-
-
 def _json_default(o):
     """备份 JSON 里的 BLOB 用 base64 + 标记，别用 default=str 变成 repr 文本"""
     if isinstance(o, (bytes, bytearray, memoryview)):
@@ -1208,6 +1198,12 @@ def create_backup(src_ep, dst_ep, src_row, dst_row, session_id, mode,
           同库场景下反而把没动过的原对话行删掉。
     extra_meta: 需要一并写入 meta 的额外字段
     """
+    global _LAST_CREATED_BP
+    _LAST_CREATED_BP = ""
+    # 先校验再拼路径建目录（评审 K13 / S-B#2）：以前先 bp.mkdir 后校验，未校验的
+    # session_id[:8] 含 ../ 时会在备份根外建目录，校验失败后还留下空目录。
+    if not _is_safe_id_component(session_id):
+        raise RuntimeError(f"备份会话 id 含非法路径成分，拒绝创建备份：{session_id!r}")
     # 单对话备份统一放 migrate_backups/session/，与 migrate.py 的整账号备份分开
     # （两者 meta.json 格式不同，混在一起会让 --backups 列出、--rollback 撞 KeyError）。
     # ⚠️ 给了 --backup-dir 也要套一层 session/：以前自定义目录是平铺写入的，
@@ -1362,7 +1358,7 @@ def create_backup(src_ep, dst_ep, src_row, dst_row, session_id, mode,
     # 以前完全不备份 tasks/，move 后回滚 = 任务数据永久丢失
     seen_task_dirs = []
     for tag_, ep in (("src_tasks", src_ep), ("dst_tasks", dst_ep)):
-        tdir = ep.tasks_dir / session_id
+        tdir = _safe_task_path(ep.tasks_dir, session_id)
         if not tdir.is_dir():
             continue
         if any(tdir == d for d in seen_task_dirs):   # 同版本：源目标同一个目录，只备一次
@@ -1385,6 +1381,7 @@ def create_backup(src_ep, dst_ep, src_row, dst_row, session_id, mode,
     if extra_meta:
         meta.update(extra_meta)
     _write_meta(bp, meta)
+    _LAST_CREATED_BP = bp.name
     return bp
 
 
@@ -1405,13 +1402,22 @@ def _backup_roots(backup_root=None):
         # 同时保留"平铺"的旧布局作为兼容，两种都能找到
         roots.append(Path(backup_root) / "session")
         roots.append(Path(backup_root))
+    if backup_root:
+        roots.append(Path(backup_root) / "repair_spaces")
     for name in ("domestic", "intl"):
         ep = resolve_edition(name)
         roots.append(ep.backup_dir / "session")
         roots.append(ep.backup_dir)
+        roots.append(ep.backup_dir / "repair_spaces")
     uniq = []
+    seen_r = set()
     for r in roots:
-        if r not in uniq:
+        try:
+            kr = str(r.resolve())
+        except OSError:
+            kr = str(r)
+        if kr not in seen_r:
+            seen_r.add(kr)
             uniq.append(r)
     return uniq
 
@@ -1443,6 +1449,40 @@ def _validate_backup_tag(tag):
                 or os.path.isabs(tag)
                 or re.match(r"^[A-Za-z]:", tag)   # Windows 盘符相对路径（C:xxx）
                 or ".." in Path(tag).parts)
+
+
+def _is_safe_id_component(v) -> bool:
+    """v 作为单级目录名（session_id / new_session_id 拼进 tasks/<id>）是否安全"""
+    if not isinstance(v, str) or not v or v in (".", ".."):
+        return False
+    if "/" in v or "\\" in v or ":" in v or "\x00" in v:
+        return False
+    if v != v.strip() or v.endswith("."):
+        return False
+    return True
+
+
+_LAST_CREATED_BP = ""
+
+
+
+def _safe_task_path(tasks_dir: Path, sid: str) -> Path:
+    """返回 tasks_dir 下该会话【直接子目录】的安全路径；非法或链接跳转直接抛 RuntimeError。
+
+    评审 K04 / S-A#4：
+      - 末级目录本身若是 symlink / junction 一律拒绝（绝不跟随到外部或别的会话目录去 rmtree）；
+      - resolve 后的【直接父目录】必须严格等于 tasks 根目录（不能跨子目录或越出根）。
+    """
+    if not _is_safe_id_component(sid):
+        raise RuntimeError(f"任务目录会话 id 含非法路径成分：{sid!r}")
+    base = Path(tasks_dir).resolve()
+    raw_target = base / str(sid)
+    if _is_link_or_reparse(raw_target):
+        raise RuntimeError(f"任务目录是符号链接/目录联接，拒绝跟随操作：{raw_target}")
+    cand = raw_target.resolve()
+    if cand == base or cand.parent != base:
+        raise RuntimeError(f"任务目录解析后越出 tasks 根目录直接子级：{cand}")
+    return raw_target
 
 
 def find_backup(tag, backup_root=None):
@@ -1568,61 +1608,125 @@ def _backup_entry_invalid_msg(entry) -> str:
             f"或 rel 越界 / 形状不合法），已跳过：{entry}")
 
 
-def _sanitize_restore_paths(meta: dict, roots, problems: list):
-    """把 meta 里越界的还原 / 删除路径剔除（备份被搬运或手改后的写侧护栏）。
+def _sanitize_restore_paths(meta: dict, roots, problems: list,
+                            allowed_ids=None, override_id=None, field_policies=None):
+    """把 meta 里越界/越权的还原与删除路径剔除并记账（写侧护栏，生产 rollback 必传严格参数）。
 
-    roots 必须是「src_ep 根 + dst_ep 根 + 备份目录自身」三者：
-    跨版本迁移时 `path` 落在**另一个** edition 根下，只给一个根会误剔正常条目
-    ——这正是首次启用失败的原因。两侧统一 `resolve()` 对齐符号链接与大小写；
-    Windows 8.3 短名不依赖展开，靠 `parents` 的结构化比较 + 双形态兜底处理。
-    包含关系不能用字符串 `startswith`，否则 `<root>2` 这类同前缀目录会被误放行。
-
-    覆盖三组正文条目（dict，含 `path`）与 `copied_to`（字符串列表，回滚会删它）。
-    越界条目从 meta 剔除，后续还原 / 清理循环自然跳过；同时记账让收尾如实反映。
+    护栏分层：
+      1. 字段类型：非列表（非 None）记 problems 再置空，绝不静默吞掉后仍报回滚完成；
+      2. 目录边界与归属：
+         - 传入 field_policies 时（生产 rollback 使用，评审 K02 / S-A#2）：
+           按字段独立指定 (field_roots, field_ids)，例如 src_files 只准还原回 src_ep.projects_dir
+           且属 sid；dst_files/copied_to 只准在 dst_ep.projects_dir；copied_to 在 clone 时只准属
+           new_session_id、非 clone 只准属 sid（绝不含未克隆备份塞入的 new_session_id），且
+           copied_to 不得命中 protected_src_paths（源文件备份原始路径），防止误删源正文；
+         - 未传 field_policies 时（兼容直接单元测试）：用 roots + allowed_ids + override_id。
     """
-    resolved = []
+    resolved_default = []
     for r in roots:
         try:
-            resolved.append(Path(r).resolve())
-        except (OSError, ValueError):
+            resolved_default.append(Path(r).resolve())
+        except (OSError, ValueError, TypeError):
             continue
 
-    def _inside(raw) -> bool:
+    protected_paths = set()
+    if field_policies:
+        for raw_p in field_policies.get("protected_src_paths") or []:
+            try:
+                protected_paths.add(str(Path(raw_p).resolve()).lower()
+                                    if platform.system() == "Windows" else str(Path(raw_p).resolve()))
+            except (OSError, ValueError, TypeError):
+                continue
+
+    def _norm_key(p):
+        s = str(p)
+        return s.lower() if platform.system() == "Windows" else s
+
+    def _path_reason(raw_path, ids, field_roots):
         try:
-            pp = Path(raw).resolve()
+            cand = Path(raw_path).resolve()
         except (OSError, ValueError, TypeError):
-            return False
-        # 再补一份未经 resolve 的 abspath 形态：roots 与 path 同为短名写法时
-        # 它仍可对齐；短名不展开也不影响 parents 的结构化比较。
-        # 任一形态落在 roots 内即放行（宁可多还原一个合法文件，不可少还原）。
-        try:
-            alt = Path(os.path.abspath(str(raw)))
-        except (OSError, ValueError, TypeError):
-            alt = pp
-        for cand in (pp, alt):
-            if any(cand == r or r in cand.parents for r in resolved):
-                return True
-        return False
+            return "不在数据目录内"
+        use_roots = resolved_default
+        if field_roots is not None:
+            use_roots = []
+            for r in field_roots:
+                try:
+                    use_roots.append(Path(r).resolve())
+                except (OSError, ValueError, TypeError):
+                    continue
+        in_root = False
+        for r in use_roots:
+            if cand != r and r in cand.parents:
+                in_root = True
+                if ids is not None:
+                    parts = cand.relative_to(r).parts
+                    if len(parts) < 2:
+                        return "不属于本次会话"
+                    top_name = parts[1]
+                    if not any(aid and (top_name == aid or top_name.startswith(aid + "."))
+                               for aid in ids):
+                        return "不属于本次会话"
+                break
+        return None if in_root else "不在数据目录内"
 
     for key in ("src_files", "dst_files", "override_files"):
-        items = meta.get(key) or []
+        raw_items = meta.get(key)
+        if raw_items is None:
+            meta[key] = []
+            continue
+        if not isinstance(raw_items, list):
+            problems.append(f"备份字段 {key} 类型异常（应为列表，实为 {type(raw_items).__name__}），文件恢复/清理未执行")
+            meta[key] = []
+            continue
+        if field_policies and key in field_policies:
+            f_roots, ids = field_policies[key]
+        else:
+            f_roots = None
+            ids = (override_id and [override_id]) if key == "override_files" else allowed_ids
+        if key == "override_files" and raw_items and not any(ids or ()):
+            problems.append("备份缺少合法的 override_id，无法确认覆盖文件归属，已跳过其还原")
+            meta[key] = []
+            continue
         kept = []
-        for f in items:
-            if isinstance(f, dict) and f.get("path") and not _inside(str(f["path"])):
-                problems.append(f"还原路径不在数据目录内，已跳过：{f['path']}")
+        for f in raw_items:
+            if not isinstance(f, dict) or not f.get("path"):
+                problems.append(f"备份条目形状不合法（缺 path 或非对象），已跳过：{str(f)[:80]}")
+                continue
+            why = _path_reason(f["path"], ids, f_roots)
+            if why:
+                problems.append(f"还原路径{why}，已跳过：{f['path']}")
                 continue
             kept.append(f)
         meta[key] = kept
 
-    copied = meta.get("copied_to") or []
+    raw_copied = meta.get("copied_to")
+    if raw_copied is None:
+        meta["copied_to"] = []
+        return
+    if not isinstance(raw_copied, list):
+        problems.append(f"备份字段 copied_to 类型异常（应为列表，实为 {type(raw_copied).__name__}），清理未执行")
+        meta["copied_to"] = []
+        return
+    if field_policies and "copied_to" in field_policies:
+        c_roots, c_ids = field_policies["copied_to"]
+    else:
+        c_roots, c_ids = None, allowed_ids
     kept = []
-    for rel in copied:
-        # 非字符串会在回滚的 Path(rel) 处 TypeError 崩在半途（同样是手改 meta 可达）
+    for rel in raw_copied:
         if not isinstance(rel, str) or not rel:
             problems.append(f"清理路径不是有效字符串，已跳过：{rel!r}")
             continue
-        if not _inside(rel):
-            problems.append(f"清理路径不在数据目录内，已跳过：{rel}")
+        why = _path_reason(rel, c_ids, c_roots)
+        if why:
+            problems.append(f"清理路径{why}，已跳过：{rel}")
+            continue
+        try:
+            ck = _norm_key(Path(rel).resolve())
+        except (OSError, ValueError, TypeError):
+            ck = None
+        if ck is not None and ck in protected_paths:
+            problems.append(f"清理路径指向源会话原始正文文件（拒绝删除源侧文件），已跳过：{rel}")
             continue
         kept.append(rel)
     meta["copied_to"] = kept
@@ -1689,6 +1793,111 @@ def _load_backup_json(path: Path, problems, what: str):
         return None
 
 
+def _session_exists_in_db(db_path, sid):
+    """只读查询会话 id 当前是否在该库 sessions 表中：True 在 / False 不在 / None 库不可读。"""
+    conn = None
+    try:
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+        r = conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)).fetchone()
+        return r is not None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _unique_prefull_path(bp: Path, base_name: str = "prefull_rollback") -> Path:
+    """返回备份目录内唯一不存在的保护快照路径（绝不覆盖/删除历史保护快照）"""
+    cand = Path(bp) / f"{base_name}.db"
+    seq = 2
+    while cand.exists():
+        cand = Path(bp) / f"{base_name}_{seq}.db"
+        seq += 1
+    return cand
+
+
+def _restore_missing_path(backup: Path, dest: Path, *, task=False) -> bool:
+    """在同卷临时目录完成复制后再发布，失败的半份文件不会被重试误认成完整副本。"""
+    if _is_link_or_reparse(dest):
+        raise RuntimeError(f"源路径是链接，已拒绝恢复：{dest}")
+    if dest.exists():
+        if task:
+            return dest.is_dir()
+        return not backup.exists() or dest.is_dir() == backup.is_dir()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(dest.parent), prefix=".restore-") as tmp:
+        staged = Path(tmp) / dest.name
+        if not (copy_tree if task else safe_copy)(backup, staged):
+            return False
+        if dest.exists() or _is_link_or_reparse(dest):
+            return False
+        staged.rename(dest)
+    return dest.exists()
+
+
+def _ensure_src_files_present(bp: Path, meta: dict, problems: list) -> list:
+    """从备份补齐【缺失】的源正文文件（已存在的不覆盖），返回补齐后仍缺失的路径列表。
+
+    与「库行是否覆盖」解耦（评审 K01 / S-A#1 / S-C#1）：
+      - 重试回滚：源行已恢复但正文上次恢复失败 → 源行不动，缺失正文照样补齐；
+      - 源行因云同步重现但正文已删 → 源行不动，补齐缺失源正文后源侧重新完整；
+      - 已存在的源文件（可能是用户新改动）不覆盖，只确认路径存在。
+    """
+    still_missing = []
+    for f in (meta.get("src_files") or []):
+        if not isinstance(f, dict) or not f.get("path"):
+            msg = _backup_entry_invalid_msg(f)
+            if msg not in problems:
+                problems.append(msg)
+            continue
+        dst_p = Path(f["path"])
+        srcf = _backup_file_path(bp, "files", f)
+        if dst_p.exists() and not _is_link_or_reparse(dst_p):
+            if dst_p.is_dir() == f.get("is_dir", dst_p.is_dir()):
+                continue
+            problems.append(f"源路径类型不符：{dst_p}")
+            still_missing.append(str(dst_p))
+            continue
+        if srcf is None or not srcf.exists():
+            msg = (f"备份缺少 {srcf.relative_to(bp)}，源目录也无此文件"
+                   if srcf is not None else _backup_entry_invalid_msg(f))
+            if msg not in problems:
+                problems.append(msg)
+            if str(dst_p) not in still_missing:
+                still_missing.append(str(dst_p))
+            continue
+        if _restore_missing_path(srcf, dst_p):
+            print(f"  ✅ 已补齐缺失的源文件 {f.get('name') or dst_p.name}")
+        else:
+            problems.append(f"补齐源文件 {f.get('name') or dst_p.name}")
+            if str(dst_p) not in still_missing:
+                still_missing.append(str(dst_p))
+    return still_missing
+
+
+def _require_source_files(bp, meta, ep, sid, problems):
+    """精确和整库回滚共享同一门控。失败时禁止替换目标库或清理其文件。"""
+    try:
+        missing = _ensure_src_files_present(bp, meta, problems)
+        if missing:
+            problems.append(f"仍有 {len(missing)} 个源文件未恢复")
+        tasks = bp / "src_tasks"
+        if not problems and (meta.get("src_tasks") or meta.get("tasks_copied") or tasks.exists()):
+            dest = _safe_task_path(ep.tasks_dir, sid)
+            if not _restore_missing_path(tasks, dest, task=True):
+                problems.append("还原源侧任务数据失败")
+    except (OSError, RuntimeError) as e:
+        problems.append(f"源文件或任务恢复失败：{e}")
+    if problems:
+        problems.append("源侧数据尚未恢复完整，已保留目标侧完整副本未清理（可重跑回滚续做）")
+        _report_rollback(problems, "")
+        sys.exit(1)
+
+
 def rollback(tag, backup_root=None, full=False, assume_yes=False):
     """回滚单对话迁移"""
     # 标签来自命令行，可能是相对/绝对路径（如 ../../etc）——会被拼进候选备份根目录，
@@ -1736,6 +1945,8 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
     # 两个工具的备份格式不同：migrate.py 的整账号备份没有 from_edition / kind，
     # 拿来跑单对话回滚会直接 KeyError traceback
     _kind = str(meta.get("kind", ""))
+    if _kind == "repair_spaces":
+        return _rollback_repair(bp, meta, assume_yes=assume_yes)
     if _kind == "project_import":
         print(f"❌ {bp.name} 是跨设备项目导入的备份，不是单对话迁移的备份")
         print("   回滚请用：python3 scripts/migrate_project.py --rollback <TAG>")
@@ -1744,6 +1955,14 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
         print(f"❌ {bp.name} 不是单对话迁移的备份（很可能是 migrate.py 的整账号备份）")
         print("   整账号回滚请用：python3 scripts/migrate.py --rollback <TAG>")
         print("   单对话备份请用：python3 scripts/migrate_session.py --backups 查看")
+        sys.exit(1)
+    # meta 里的 id 会拼进 tasks/<id> 做 rmtree / copytree：必须先做严格路径成分校验，
+    # 否则篡改的 session_id / new_session_id（绝对路径或 ../）会把数据目录外任意目录删掉。
+    if not _is_safe_id_component(meta.get("session_id")):
+        print(f"❌ 备份 meta.json 的 session_id 含非法路径成分，拒绝回滚：{meta.get('session_id')!r}")
+        sys.exit(1)
+    if _kind == "session_clone" and not _is_safe_id_component(meta.get("new_session_id")):
+        print(f"❌ 备份 meta.json 的 new_session_id 含非法路径成分，拒绝回滚：{meta.get('new_session_id')!r}")
         sys.exit(1)
     src_ep = resolve_edition(meta["from_edition"])
     dst_ep = resolve_edition(meta["to_edition"])
@@ -1756,7 +1975,20 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
     print(f"  对话:       {sid}")
     print(f"  方向:       {src_ep.label} → {dst_ep.label}")
     print(f"  模式:       {meta.get('mode')}")
-    print(f"  源已删除:   {'是' if meta.get('source_deleted') else '否'}")
+    _same_root_db = src_ep.db == dst_ep.db
+    _src_deleted_flag = bool(meta.get("source_deleted"))
+    _src_row_present_now = None
+    _src_db_readable = True
+    if _src_deleted_flag and not _same_root_db:
+        # 实查源库行当前是否已存在（只读）：仅用来决定【是否插回/覆盖源库行】，
+        # 绝不用来决定【是否恢复源正文/任务】（评审 K01：二者必须解耦）。
+        _ex_now = _session_exists_in_db(src_ep.db, sid)
+        if _ex_now is None:
+            _src_db_readable = False
+        else:
+            _src_row_present_now = _ex_now
+    print(f"  源已删除:   {'是' if meta.get('source_deleted') else '否'}"
+          f"{'（实查源库当前该行仍存在：不覆盖该库行，但会补齐缺失源正文/任务后再清理目标）' if _src_row_present_now is True else ''}")
     # 「目标被覆盖」只反映同 id 的那条；软冲突时被删掉的是另一条同名旧对话，
     # 只打「否」会让用户以为目标什么都没动过
     print(f"  目标被覆盖: {'是' if meta.get('target_overwritten') else '否'}"
@@ -1768,8 +2000,7 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
     # 源库一并覆盖，会把源版本迁移之后新增的对话 / 消息一起抹掉，而用户选 copy
     # 恰恰是为了保住源；正文文件同样会被还原成备份里的旧内容。
     # 例外：同版本迁移（同属一个库，备份里只会有 snapshot_src.db），那一份必须照还原。
-    _same_root_db = src_ep.db == dst_ep.db
-    _restore_src_side = bool(meta.get("source_deleted")) or _same_root_db
+    _restore_src_side = _src_deleted_flag or _same_root_db
 
     if full:
         print("  ⚠️  整库恢复模式：会把迁移波及到的数据库整体还原到迁移前，")
@@ -1783,162 +2014,143 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
         # 返回 False：main() 据此以非零退出，自动化才能区分「取消」与「回滚成功」
         return False
 
+    # 源库打不开时直接中止回滚（在任何目标侧删改之前）：否则会先 commit 删目标行，
+    # 随后连源库插回失败，形成「目标已删、源未恢复」的半回滚（S-C#1 附带隐患）。
+    if not _src_db_readable:
+        print(f"  ❌ 源数据库当前无法只读连接（被占用/锁定或损坏）：{src_ep.db}")
+        print("     为避免「目标已清理、源未恢复」的半回滚，已在改动任何数据前中止。")
+        print("     请关闭占用源库的客户端后重新执行同一回滚命令。")
+        sys.exit(1)
+
     # 回滚里凡是「可能失败但不能崩栈」的步骤都往这里记一笔，由收尾汇总统一告知。
-    # 以前不管有没有做到都打「✅ 回滚完成」，半回滚态最难排查，假话代价太高。
     rollback_problems = []
 
     # 写侧护栏：meta 里的 path / copied_to 都是绝对路径，备份被搬运或手改后
-    # 不能让回滚写到任意位置。roots 同时给两个 edition 根（跨版本迁移的 path
-    # 属于另一个根）与备份自身；必须放在任何写操作之前。
-    _sanitize_restore_paths(meta, (src_ep.root, dst_ep.root, bp), rollback_problems)
+    # 不能让回滚写到任意位置。只允许落在两侧 edition 的 projects/ 内（正文产物的
+    # 真实位置）：edition 根本身、storage/security、备份目录都因此不可能被 rmtree。
+    # 跨版本迁移的两侧 path 分属不同 edition，所以两个 projects_dir 都要给。
+    # 按 kind 与字段区分允许根目录与 ID（评审 K02 / S-A#2）：clone 的删除目标只属于 new_sid，
+    # 绝不能包含原始 sid；非 clone 备份额外出现的 new_session_id 一律不加入允许列表。
+    _ids_main = [meta.get("new_session_id")] if (
+        _kind == "session_clone" and meta.get("new_session_id")) else [sid]
+    _ov_id = meta.get("override_id") if _is_safe_id_component(meta.get("override_id")) else None
+    src_entries = meta.get("src_files")
+    _field_policies = {
+        "src_files": ((src_ep.projects_dir,), [sid]),
+        "dst_files": ((dst_ep.projects_dir,), [sid]),
+        "override_files": ((dst_ep.projects_dir,), [_ov_id] if _ov_id else []),
+        "copied_to": ((dst_ep.projects_dir,), _ids_main),
+        "protected_src_paths": [
+            f.get("path") for f in (src_entries if isinstance(src_entries, list) else [])
+            if isinstance(f, dict) and f.get("path")
+        ],
+    }
+    _sanitize_restore_paths(meta, (src_ep.projects_dir, dst_ep.projects_dir), rollback_problems,
+                            allowed_ids=_ids_main, override_id=_ov_id,
+                            field_policies=_field_policies)
+    if _src_deleted_flag and not src_entries and (meta["copied_to"] or (bp / "files").exists()):
+        rollback_problems.append("源正文清单缺失，无法确认源侧完整性")
+    if rollback_problems:
+        _report_rollback(rollback_problems, "")
+        sys.exit(1)
 
     if full:
-        # 先检查需要的快照是否齐全，缺一个就不开始恢复：
-        # 否则会出现「一侧已回滚、另一侧停在迁移后」的半回滚，库与正文不一致。
-        # 同版本迁移只生成 snapshot_src.db（两库是同一个），不能要求 dst。
-        _same_db = (src_ep.db == dst_ep.db)
-        _needed = []
-        for snapshot, ep in (("snapshot_src.db", src_ep), ("snapshot_dst.db", dst_ep)):
-            if snapshot == "snapshot_dst.db" and _same_db:
-                continue
-            if ep.db == src_ep.db and not _restore_src_side:
-                continue
-            _needed.append((snapshot, ep))
-        _missing = [f"{ep.label}（{sn}）" for sn, ep in _needed if not (bp / sn).exists()]
-        if _missing:
-            print(f"  ❌ 备份里缺少 {len(_missing)} 个整库快照：{'、'.join(_missing)}")
-            print("     未开始回滚（数据库与文件都未改动），请换一个完整备份。")
-            sys.exit(1)
-
-        restored = False
-        for snapshot, ep in _needed:
-            f = bp / snapshot
-            if not f.exists():
-                continue
-            # 覆盖前先把"当前库"另存一份，回滚后发现问题还有得救。
-            # 这份保护快照失败就不能继续：覆盖之后再也回不到当前状态了。
-            if ep.db.exists():
-                if not snapshot_db(ep.db, bp / ("prefull_" + ep.name + ".db")):
-                    print(f"  ❌ 无法为当前 {ep.label} 库创建保护快照，已中止 --full 回滚。")
-                    print("     保护快照失败时继续覆盖，出问题就再也回不到当前状态。")
-                    sys.exit(1)
-            # 必须先清 -wal / -shm：只覆盖主库的话，SQLite 下次打开会把
-            # 与新主库不匹配的旧 WAL 重放上去，整库恢复等于白做。
-            # 清理失败（客户端仍持句柄）时不能硬着头皮覆盖主库。
-            if not _remove_db_sidecars(ep.db):
-                print(f"  ❌ 未清理 {ep.db.name} 的 -wal / -shm，继续覆盖会让整库恢复失效，已中止。")
-                print("     请关闭 WorkBuddy 客户端后重新执行 --rollback --full")
+        # 先校验全部需要的快照，避免源库已替换后才发现目标备份损坏。
+        restore_source = _restore_src_side and _src_row_present_now is not True
+        needed = []
+        if restore_source:
+            needed.append((bp / "snapshot_src.db", src_ep))
+        if not _same_root_db:
+            needed.append((bp / "snapshot_dst.db", dst_ep))
+        for snap, ep in needed:
+            valid, why = _check_db_file_valid(snap, sid if ep is src_ep else None)
+            if not valid:
+                print(f"  ❌ 整库快照无效（{why}）：{snap}，未开始回滚。")
                 sys.exit(1)
-            try:
-                shutil.copy2(str(f), str(ep.db))
-            except OSError as e:
-                # 这一行前刚删掉 -wal/-shm：覆盖失败若裸抛 OSError，顶层收不到，
-                # 用户只会看到 traceback，连「重跑续做」的提示都没有
-                print(f"  ❌ 覆盖 {ep.db.name} 失败（{e}）：数据库可能停在半还原状态。")
-                print(f"     可重跑同一条 --rollback 续做；或从 {bp / snapshot} 手动恢复。")
-                return False
-            print(f"  ✅ 已整库恢复 {ep.label}")
-            restored = True
 
-        if not restored:
-            # copy 模式下源侧快照是主动跳过的，说清楚「为什么没得恢复」，
-            # 否则用户会以为是备份损坏
-            if _same_root_db:
-                how = "同版本迁移只产生一个整库快照，它也不见了"
-            elif not _restore_src_side:
-                how = f"源侧未被本次迁移改动（copy 模式）而跳过，{dst_ep.label} 侧又没有快照"
-            else:
-                how = "备份里两个整库快照都不在"
-            print(f"  ❌ 无法 --full 恢复：{how}。")
-            print("     请改用不带 --full 的精确回滚，或先 --backups 确认备份内容。")
-            sys.exit(1)
-
-        # 文件层面也要回到迁移前：否则"整库回滚"名不副实（库回来了、正文还在目标侧）
-        for rel in meta.get("copied_to", []):
-            p = Path(rel)
-            if not p.exists():
-                continue
-            if remove_path(p):
-                print(f"  ✅ 已删除 {p.name}")
-            else:
-                # 删不掉必须记账：否则收尾照样打印「整库回滚完成」
-                rollback_problems.append(f"删除 {p.name}")
         if _restore_src_side:
-            for f in meta.get("src_files", []):
-                srcf = _backup_file_path(bp, "files", f)
+            _require_source_files(bp, meta, src_ep, sid, rollback_problems)
+        else:
+            print("  ⏭️  copy 模式：跳过源库和源文件还原")
+        for snap, ep in needed:
+            if ep.db != src_ep.db and _src_deleted_flag and _session_exists_in_db(src_ep.db, sid) is not True:
+                print("  ❌ 未能确认源会话已恢复，已保留目标侧副本。")
+                sys.exit(1)
+            if not _restore_db_snapshot(bp, snap, ep, "prefull_" + ep.name):
+                sys.exit(1)
+            print(f"  ✅ 已整库恢复 {ep.label}")
+
+        for rel in meta["copied_to"]:
+            p = Path(rel)
+            if p.exists():
+                if remove_path(p):
+                    print(f"  ✅ 已删除 {p.name}")
+                else:
+                    rollback_problems.append(f"删除 {p.name}")
+        for group in ("dst_files", "override_files"):
+            for f in meta[group]:
+                srcf = _backup_file_path(bp, group, f)
                 if srcf is None or not f.get("name") or not f.get("path"):
-                    _msg = _backup_entry_invalid_msg(f)
-                    if _msg not in rollback_problems:
-                        rollback_problems.append(_msg)
+                    rollback_problems.append(_backup_entry_invalid_msg(f))
                     continue
-                if srcf.exists() and safe_copy(srcf, Path(f["path"])):
-                    print(f"  ✅ 已还原源文件 {f['name']}")
-                elif srcf.exists():
-                    rollback_problems.append(f"还原源文件 {f['name']}")
-        elif meta.get("src_files"):
-            print(f"  ⏭️  copy 模式：{len(meta['src_files'])} 个源侧正文文件未被删除，跳过还原")
-        # 覆盖路径必须还原目标侧的原有文件：硬冲突/软冲突覆盖后只删 copied_to 的话，
-        # 库行从快照回来了，目标 jsonl 却被删且没还原 → "对话行在、正文空"
-        for f in meta.get("dst_files", []):
-            srcf = _backup_file_path(bp, "dst_files", f)
-            if srcf is None or not f.get("name") or not f.get("path"):
-                _msg = _backup_entry_invalid_msg(f)
-                if _msg not in rollback_problems:
-                    rollback_problems.append(_msg)
-                continue
-            if srcf.exists() and safe_copy(srcf, Path(f["path"])):
-                print(f"  ✅ 已还原目标原有文件 {f['name']}")
-            elif srcf.exists():
-                rollback_problems.append(f"还原目标原有文件 {f['name']}")
-        for f in meta.get("override_files", []):
-            srcf = _backup_file_path(bp, "override_files", f)
-            if srcf is None or not f.get("name") or not f.get("path"):
-                _msg = _backup_entry_invalid_msg(f)
-                if _msg not in rollback_problems:
-                    rollback_problems.append(_msg)
-                continue
-            if srcf.exists() and safe_copy(srcf, Path(f["path"])):
-                print(f"  ✅ 已还原被覆盖的旧对话文件 {f['name']}")
-            elif srcf.exists():
-                rollback_problems.append(f"还原被覆盖的旧对话文件 {f['name']}")
-        if meta.get("tasks_copied"):
-            dt = dst_ep.tasks_dir / sid
-            if dt.exists():
-                if remove_path(dt):
-                    print("  ✅ 已删除目标侧任务数据")
-                else:
-                    rollback_problems.append("删除目标侧任务数据")
-        # 目标侧迁移前就有的任务数据也要回来
-        if (bp / "dst_tasks").exists():
-            dt = dst_ep.tasks_dir / sid
-            if not dt.exists():
-                dt.parent.mkdir(parents=True, exist_ok=True)
-                if copy_tree(bp / "dst_tasks", dt):
-                    print("  ✅ 已还原目标侧原有任务数据")
-                else:
-                    rollback_problems.append("还原目标侧原有任务数据")
-        if _restore_src_side and (bp / "src_tasks").exists():
-            st = src_ep.tasks_dir / sid
-            if not st.exists():
-                st.parent.mkdir(parents=True, exist_ok=True)
-                if copy_tree(bp / "src_tasks", st):
-                    print("  ✅ 已还原源侧任务数据")
-                else:
-                    rollback_problems.append("还原源侧任务数据")
+                if srcf.exists():
+                    if safe_copy(srcf, Path(f["path"])):
+                        print(f"  ✅ 已还原目标原有文件 {f['name']}")
+                    else:
+                        rollback_problems.append(f"还原目标原有文件 {f['name']}")
+
+        if not _same_root_db:
+            try:
+                dst_tasks = _safe_task_path(dst_ep.tasks_dir, sid)
+                if meta.get("tasks_copied") and not remove_path(dst_tasks):
+                    rollback_problems.append("删除目标侧迁移任务数据")
+                if (bp / "dst_tasks").exists() and not dst_tasks.exists():
+                    dst_tasks.parent.mkdir(parents=True, exist_ok=True)
+                    if not copy_tree(bp / "dst_tasks", dst_tasks):
+                        rollback_problems.append("还原目标侧任务数据")
+            except (RuntimeError, OSError) as e:
+                rollback_problems.append(f"还原目标任务目录（{e}）")
+        if meta.get("kind") == "session_clone" and meta.get("new_session_id"):
+            try:
+                _nt = _safe_task_path(dst_ep.tasks_dir, meta["new_session_id"])
+                if meta.get("cloned_tasks") and not remove_path(_nt):
+                    rollback_problems.append("清理克隆任务目录失败")
+            except RuntimeError as e:
+                rollback_problems.append(f"清理克隆任务目录（{e}）")
+
         _check_backup_files_present(bp, meta, rollback_problems)
         if not _report_rollback(rollback_problems, "整库回滚完成（库 + 正文 + 任务数据）"):
             sys.exit(1)
         return True
 
-    # 同版本迁移：回滚就是把 user_id 改回去
+    # 同版本迁移：回滚把 user_id 改回去；若迁移重映射过分组则一并恢复原 space_id
     if meta.get("kind") == "session_intra":
         conn = connect_rw(dst_ep.db)
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.execute(
-                "UPDATE sessions SET user_id = ? WHERE id = ?",
-                (meta.get("source_user_id", ""), sid),
-            )
+            sf = bp / "src_session.json"
+            orig_row = _load_backup_json(sf, rollback_problems,
+                                         "读取同版本迁移前 session 快照") if sf.exists() else None
+            has_sp_col = "space_id" in table_columns(conn, "sessions")
+            if has_sp_col and isinstance(orig_row, dict) and "space_id" in orig_row:
+                conn.execute(
+                    "UPDATE sessions SET user_id = ?, space_id = ? WHERE id = ?",
+                    (meta.get("source_user_id", ""), orig_row.get("space_id"), sid),
+                )
+            elif has_sp_col and meta.get("space_remap"):
+                # 原 space_id 快照缺失/损坏：恢复 user_id 并把 space_id 置为安全 NULL 再清理复制组，
+                # 绝不能保留指向 copied_id 的 space_id 然后把 copied_id 删掉造悬空！
+                conn.execute("UPDATE sessions SET user_id = ?, space_id = NULL WHERE id = ?",
+                             (meta.get("source_user_id", ""), sid))
+                rollback_problems.append(
+                    "同版本原 space_id 快照不可用，已兜底置空未分组并清理复制组（避免悬空）")
+            else:
+                conn.execute(
+                    "UPDATE sessions SET user_id = ? WHERE id = ?",
+                    (meta.get("source_user_id", ""), sid),
+                )
+            # 三条分支统一调用一次：正常恢复分组后也要清理复制组/还原复用组的拨快活动时间
+            _undo_space_remap(conn, meta, sid, rollback_problems)
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             n = conn.execute(
@@ -1974,6 +2186,8 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
             conn.execute("DELETE FROM sessions WHERE id = ?", (new_sid,))
             if _has_usage_table(conn):
                 conn.execute("DELETE FROM session_usage WHERE session_id = ?", (new_sid,))
+            # 克隆产生的分组复制要先删副本行再清理复制组（逆操作本身同事务）
+            _undo_space_remap(conn, meta, new_sid, rollback_problems)
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             print(f"  ✅ 已删除克隆出的对话 {new_sid[:8]}…")
@@ -1987,7 +2201,7 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
                 else:
                     rollback_problems.append(f"删除克隆出的文件 {p.name}")
         if meta.get("cloned_tasks"):
-            td = dst_ep.tasks_dir / new_sid
+            td = _safe_task_path(dst_ep.tasks_dir, new_sid)
             if td.exists():
                 if remove_path(td):
                     print("  ✅ 已删除克隆的任务数据")
@@ -1997,12 +2211,62 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
             sys.exit(1)
         return True
 
-    # 精确回滚
-    # 1) 目标侧：删除写入的行与文件，恢复被覆盖的原行/原文件
+    # 精确回滚（跨版本 move / copy）：先恢复源侧并确认源正文就位，再清理目标侧（评审 K01）
+    # 1) 源侧先行恢复：
+    #    - 源库行仅「当前不存在」时插回（已存在则保留该行不覆盖，保护重试与用户新改动）；
+    #    - 源正文按「缺失必补齐、已存在不覆盖」恢复并验证路径存在；
+    #    - 源 tasks 仅在缺失时恢复（不覆盖已有任务）。
+    #    只有源侧完整就绪后才动目标侧；否则保留目标侧完整副本不删，返回非零供重跑续做。
+    if _restore_src_side:
+        try:
+            sconn = connect_rw(src_ep.db)
+            try:
+                # 在同一写事务内检查和插入，避免预检后重现的行被 REPLACE 覆盖。
+                sconn.execute("BEGIN IMMEDIATE")
+                exists = sconn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone()
+                if not exists:
+                    row = _load_backup_json(bp / "src_session.json", rollback_problems,
+                                            "把 session 行插回源版本")
+                    if not row or row.get("id") != sid:
+                        raise RuntimeError("源会话备份缺失、损坏或 id 不匹配")
+                    cols = [c for c in table_columns(sconn, "sessions") if c in row]
+                    sconn.execute(
+                        f"INSERT INTO sessions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                        [row[c] for c in cols],
+                    )
+                    if (bp / "src_usage.json").exists() and _has_usage_table(sconn):
+                        u = _load_backup_json(bp / "src_usage.json", rollback_problems,
+                                              "恢复源侧 session_usage")
+                        if not u or u.get("session_id") != sid:
+                            raise RuntimeError("源用量备份损坏或 session_id 不匹配")
+                        ucols = [c for c in table_columns(sconn, "session_usage") if c in u]
+                        if ucols:
+                            sconn.execute(
+                                f"INSERT OR REPLACE INTO session_usage ({','.join(ucols)}) VALUES ({','.join('?' * len(ucols))})",
+                                [u[c] for c in ucols],
+                            )
+                    if not sconn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
+                        raise RuntimeError("源会话写入未生效")
+                    sconn.commit()
+                    print("  ✅ 已把 session 行插回源版本")
+                else:
+                    sconn.rollback()
+                    print("  ⏭️  源库该会话行已存在：保留现有源行与用量不覆盖（仅补齐缺失文件）")
+            finally:
+                sconn.close()
+        except (sqlite3.Error, RuntimeError, OSError, OverflowError) as e:
+            rollback_problems.append(f"源库恢复异常：{type(e).__name__}: {e}，已保留目标侧完整副本")
+            _report_rollback(rollback_problems, "")
+            sys.exit(1)
+        _require_source_files(bp, meta, src_ep, sid, rollback_problems)
+        if _session_exists_in_db(src_ep.db, sid) is not True:
+            print("  ❌ 未能确认源会话已恢复，已保留目标侧完整副本。")
+            sys.exit(1)
+
+    # 2) 目标侧：删除写入的行与文件，恢复被覆盖的原行/原文件（源侧已就绪或无需恢复源）
     conn = connect_rw(dst_ep.db)
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        # 目标行是否**真的**被还原（不只是备份文件在）：驱动下面要不要删 usage
         _target_row_restored = False
         if meta.get("target_existed"):
             if (bp / "dst_session.json").exists():
@@ -2017,13 +2281,9 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
                     _target_row_restored = True
                     print("  ✅ 已恢复目标原有 session 行")
                 else:
-                    # 备份损坏，恢复不了；目标行已经迁过来了，删掉等于连原件一起丢，
-                    # 所以保持现状并由收尾汇总告知
                     rollback_problems.append("恢复目标原有 session 行（备份损坏，已保留迁移后的行）")
                     print("  ⚠️  目标原有 session 行未能恢复（备份不可用，已保留迁移后的行）")
             else:
-                # target_existed=True 但 dst_session.json 缺失：原行只存在于整库快照里
-                # （不跑 --full 不会还原）。此时 DELETE 会把目标侧直接清空 —— 不能删。
                 rollback_problems.append("恢复目标原有 session 行（备份缺失，已保留迁移后的行）")
                 print("  ⚠️  备份里缺少 dst_session.json，无法还原目标原有行；")
                 print("     已保留迁移后的行（删掉它等于把目标侧清空）。可改用 --full 回滚。")
@@ -2031,15 +2291,14 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
             conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
             print("  ✅ 已删除目标侧的 session 行")
 
-        # 保留目标行时不能删 usage，否则留下「行在、用量没了」的孤儿。
-        # 判据是「原行是否真的还原」，不是「备份文件在不在」——文件在但损坏时
-        # 同样保留迁移后的行，那时删 usage 一样会造孤儿。
+        # 保留目标行时不能删/覆盖 usage，否则留下「行与用量来自不同版本」的不一致（K05）
         _keep_target = bool(meta.get("target_existed")) and not _target_row_restored
         if _has_usage_table(conn) and not _keep_target:
             conn.execute("DELETE FROM session_usage WHERE session_id = ?", (sid,))
         elif _keep_target:
-            rollback_problems.append("目标行已保留，其 session_usage 未删除（避免孤儿）")
-        if (bp / "dst_usage.json").exists():
+            rollback_problems.append("目标行已保留，其 session_usage 未删除（避免孤儿）也未用旧用量覆盖（保持迁移后状态一致）")
+            print("  ⏭️  已保留目标当前 session_usage（与保留的迁移会话行一致，未用旧用量覆盖）")
+        if (bp / "dst_usage.json").exists() and not _keep_target:
             u = _load_backup_json(bp / "dst_usage.json", rollback_problems,
                                   "恢复目标原有 session_usage")
             if u:
@@ -2056,6 +2315,11 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
                     else:
                         print("  ℹ️  备份的用量列与目标表无交集，用量记录未恢复")
                         rollback_problems.append("用量列与目标表无交集，未恢复")
+        if not _keep_target:
+            _undo_space_remap(conn, meta, sid, rollback_problems)
+        elif meta.get("space_remap"):
+            rollback_problems.append(
+                "目标原行未还原、已保留迁移后的会话行：分组逆操作已跳过以避免悬空引用")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
@@ -2075,11 +2339,9 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
                 )
                 conn.commit()
                 print(f"  ✅ 已恢复目标中被覆盖的旧对话 {str(row.get('id'))[:8]}…")
-            # usage 行同样要恢复：迁移时 DELETE 过，不还原的话用量统计会凭空消失
             uf = bp / "override_usage.json"
             if uf.exists():
-                u = _load_backup_json(uf, rollback_problems,
-                                      "恢复其 session_usage")
+                u = _load_backup_json(uf, rollback_problems, "恢复其 session_usage")
                 if u:
                     if not _has_usage_table(conn):
                         print("  ℹ️  目标库没有 session_usage 表，用量记录未恢复")
@@ -2109,16 +2371,16 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
                 else:
                     rollback_problems.append(f"还原被覆盖的旧文件 {f['name']}")
 
-    # 删除复制过去的文件；若之前覆盖了目标文件则还原
-    for rel in meta.get("copied_to", []):
+    if _keep_target and (meta.get("copied_to") or meta.get("dst_files")):
+        print("  ⏭️  已保留迁移后的目标正文文件（与保留的迁移会话行保持一致，未删未覆盖）")
+    for rel in ([] if _keep_target else meta.get("copied_to", [])):
         p = Path(rel)
         if p.exists():
-            # 可能是复制过去的 tool-results 目录
             if remove_path(p):
                 print(f"  ✅ 已删除 {p.name}")
             else:
                 rollback_problems.append(f"删除目标侧残留文件 {p.name}")
-    for f in meta.get("dst_files", []):
+    for f in ([] if _keep_target else meta.get("dst_files", [])):
         srcf = _backup_file_path(bp, "dst_files", f)
         if srcf is None or not f.get("name") or not f.get("path"):
             _msg = _backup_entry_invalid_msg(f)
@@ -2131,76 +2393,24 @@ def rollback(tag, backup_root=None, full=False, assume_yes=False):
             else:
                 rollback_problems.append(f"还原目标原有文件 {f['name']}")
 
-    # 2) 源侧：若迁移时删除了源，则插回
-    if meta.get("source_deleted"):
-        conn = connect_rw(src_ep.db)
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            row = _load_backup_json(bp / "src_session.json", rollback_problems,
-                                    "把 session 行插回源版本")
-            if row:
-                cols = [c for c in row.keys() if c in table_columns(conn, "sessions")]
-                conn.execute(
-                    f"INSERT OR REPLACE INTO sessions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
-                    [row[c] for c in cols],
-                )
-            if (bp / "src_usage.json").exists():
-                u = _load_backup_json(bp / "src_usage.json", rollback_problems,
-                                      "恢复源侧 session_usage")
-                if u:
-                    if not _has_usage_table(conn):
-                        print("  ℹ️  源库没有 session_usage 表，用量记录未恢复")
-                        rollback_problems.append("源库没有 session_usage 表，用量记录未恢复")
-                    else:
-                        ucols = [c for c in u.keys() if c in table_columns(conn, "session_usage")]
-                        if ucols:
-                            conn.execute(
-                                f"INSERT OR REPLACE INTO session_usage ({','.join(ucols)}) VALUES ({','.join('?' * len(ucols))})",
-                                [u[c] for c in ucols],
-                            )
-            conn.commit()
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            if row:
-                print("  ✅ 已把 session 行插回源版本")
-        finally:
-            conn.close()
-
-        for f in meta.get("src_files", []):
-            srcf = _backup_file_path(bp, "files", f)
-            if srcf is None or not f.get("name") or not f.get("path"):
-                _msg = _backup_entry_invalid_msg(f)
-                if _msg not in rollback_problems:
-                    rollback_problems.append(_msg)
-                continue
-            if srcf.exists():
-                if safe_copy(srcf, Path(f["path"])):
-                    print(f"  ✅ 已还原源文件 {f['name']}")
-                else:
-                    rollback_problems.append(f"还原源文件 {f['name']}")
-
-        # move 模式删掉的源 tasks 目录必须还原，否则任务数据永久丢失
-        if (bp / "src_tasks").exists():
-            src_tasks = src_ep.tasks_dir / sid
-            if not src_tasks.exists():
-                src_tasks.parent.mkdir(parents=True, exist_ok=True)
-                if copy_tree(bp / "src_tasks", src_tasks):
-                    print("  ✅ 已还原源侧任务数据")
-                else:
-                    rollback_problems.append("还原源侧任务数据")
-
-    # 目标侧 tasks：迁移复制过去的要删掉，被覆盖前的要还原
-    dst_tasks = dst_ep.tasks_dir / sid
-    if meta.get("tasks_copied") and dst_tasks.exists():
-        if remove_path(dst_tasks):
-            print(f"  ✅ 已删除目标侧任务数据 {sid[:8]}…")
-        else:
-            rollback_problems.append(f"删除目标侧任务数据 {sid[:8]}…")
-    if (bp / "dst_tasks").exists() and not dst_tasks.exists():
-        dst_tasks.parent.mkdir(parents=True, exist_ok=True)
-        if copy_tree(bp / "dst_tasks", dst_tasks):
-            print("  ✅ 已还原目标侧原有任务数据")
-        else:
-            rollback_problems.append("还原目标侧原有任务数据")
+    try:
+        dst_tasks = _safe_task_path(dst_ep.tasks_dir, sid)
+        if _keep_target:
+            if meta.get("tasks_copied") or (bp / "dst_tasks").exists():
+                print("  ⏭️  已保留目标侧当前任务目录（与保留的迁移会话行保持一致）")
+        if not _keep_target and meta.get("tasks_copied") and dst_tasks.exists():
+            if remove_path(dst_tasks):
+                print(f"  ✅ 已删除目标侧任务数据 {sid[:8]}…")
+            else:
+                rollback_problems.append(f"删除目标侧任务数据 {sid[:8]}…")
+        if not _keep_target and (bp / "dst_tasks").exists() and not dst_tasks.exists():
+            dst_tasks.parent.mkdir(parents=True, exist_ok=True)
+            if copy_tree(bp / "dst_tasks", dst_tasks):
+                print("  ✅ 已还原目标侧原有任务数据")
+            else:
+                rollback_problems.append("还原目标侧原有任务数据")
+    except RuntimeError as e:
+        rollback_problems.append(f"目标侧任务数据回滚路径异常（{e}）")
 
     _check_backup_files_present(bp, meta, rollback_problems)
 
@@ -2214,7 +2424,9 @@ def list_backups(backup_root=None):
     found = []
     broken = []
     foreign = []
+    repairs = []
     roots = _backup_roots(backup_root)
+    seen_dirs = set()
     for r in roots:
         if not r.exists():
             continue
@@ -2223,13 +2435,26 @@ def list_backups(backup_root=None):
             if not (d.is_dir() and mf.exists()):
                 continue
             try:
+                kd = str(d.resolve())
+            except OSError:
+                kd = str(d)
+            if kd in seen_dirs:
+                continue
+            seen_dirs.add(kd)
+            try:
                 meta = json.loads(mf.read_text(encoding="utf-8"))
             except Exception as e:
                 # 以前 except: continue 静默跳过坏 meta，--backups 里根本看不到它，
                 # 而 --rollback 又会提示「meta.json 无法解析」，两边说法对不上
                 broken.append((d.name, f"{type(e).__name__}: {e}"))
                 continue
+            if not isinstance(meta, dict):
+                broken.append((d.name, "meta.json 顶层不是 JSON 对象"))
+                continue
             _kind = str(meta.get("kind", ""))
+            if _kind == "repair_spaces":
+                repairs.append((d.name, meta))
+                continue
             if _kind == "project_import":
                 # 跨设备项目导入的备份：也不是本脚本的格式，别把它说成整账号备份
                 print(f"  ℹ️  {d.name} 是跨设备项目导入的备份，回滚请用："
@@ -2246,13 +2471,37 @@ def list_backups(backup_root=None):
     for _name in foreign:
         print(f"  ℹ️  {_name} 是整账号备份，回滚请用：python3 scripts/migrate.py --rollback {_name}")
 
+    # 不同根下可能存在同名 tag（同名 tag 用 --rollback 会判歧义）：展示时按 tag 去重并提示
+    def _dedupe_by_tag(pairs):
+        seen_t, out, dup_t = set(), [], set()
+        for t_, m_ in pairs:
+            if t_ in seen_t:
+                dup_t.add(t_)
+                continue
+            seen_t.add(t_)
+            out.append((t_, m_))
+        return out, dup_t
+
+    found, dup_f = _dedupe_by_tag(found)
+    repairs, dup_r = _dedupe_by_tag(repairs)
+    for _dt in sorted(dup_f | dup_r):
+        print(f"  ℹ️  多个备份目录下存在同名标签 {_dt}，列表已去重只显示一条"
+              "（回滚该标签会报歧义，请只保留一份同名备份后重试）")
+    if repairs:
+        print("分组引用修复备份（--repair-spaces）：")
+        for tag, meta in sorted(repairs, key=lambda kv: kv[0], reverse=True):
+            print(f"  {tag}  {EDITIONS.get(meta.get('edition'), meta.get('edition'))}  "
+                  f"修复 {meta.get('fixed_count', '?')} 条  "
+                  f"回滚: python3 scripts/migrate_session.py --rollback {tag}")
+        print()
     if not found:
-        print("（暂无单对话迁移备份）")
+        if not repairs:
+            print("（暂无单对话迁移备份）")
         return
     print("=" * 70)
     print("单对话迁移备份")
     print("=" * 70)
-    for tag, meta in found:
+    for tag, meta in sorted(found, key=lambda kv: kv[0], reverse=True):
         print(f"\n  📦 {tag}")
         print(f"     {EDITIONS.get(meta.get('from_edition'), '?')} → "
               f"{EDITIONS.get(meta.get('to_edition'), '?')}  "
@@ -2331,6 +2580,798 @@ def ask_conflict(src: SessionInfo, dst: SessionInfo, kind: str, assume_yes=False
         print("  请输入 y / s / n")
 
 
+# ---------------------------------------------------------------- 分组（spaces）处理
+#
+# 客户端侧栏按分组（spaces）渲染会话列表：sessions.space_id → spaces.id。
+# 两个版本的 spaces 表各自独立（同一项目在两版是两条不同 id 的记录）；跨机器导入同理。
+# space_id 悬空时：搜索/打开/继续对话正常（按 session id 直查），但分组/最近都不显示。
+
+# spaces.deleted_at 的「未删除」哨兵是 -1（或老库 NULL），写入毫秒时间戳表示软删
+_SPACE_ALIVE = "(deleted_at IS NULL OR deleted_at = -1)"
+# sessions.deleted_at 同样存在 -1 未删哨兵（实测两库都有），不能只查 IS NULL
+_SESSION_ALIVE = "(deleted_at IS NULL OR deleted_at = -1)"
+
+
+import sys as _sys_sc
+from pathlib import Path as _Path_sc
+_sc_dir = str(_Path_sc(__file__).resolve().parent)
+if _sc_dir not in _sys_sc.path:
+    _sys_sc.path.insert(0, _sc_dir)
+
+from spaces_common import (
+    ensure_writable as _ensure_writable,
+    is_link_or_reparse as _is_link_or_reparse,
+    norm_fs_path as _norm_fs_path,
+    has_space_table as _has_space_table,
+    space_table_cols as _space_table_cols,
+    space_alive as _space_alive,
+    resolve_local_device_id as _resolve_local_device_id,
+    SpaceIndex,
+)  # 单一事实源（K21）
+
+
+
+
+def _read_space_row(conn, space_id):
+    """按 id 读 spaces 行 → dict；表/行不存在返回 None（不改 conn.row_factory）"""
+    if not space_id or not _has_space_table(conn, "spaces"):
+        return None
+    cols = _space_table_cols(conn, "spaces")
+    r = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+    return dict(zip(cols, r)) if r else None
+
+
+def _read_space_folders(conn, space_id) -> list:
+    """读某分组的 space_folders 行 → [dict]；表不存在返回 []"""
+    if not space_id or not _has_space_table(conn, "space_folders"):
+        return []
+    cols = _space_table_cols(conn, "space_folders")
+    return [dict(zip(cols, r)) for r in conn.execute(
+        "SELECT * FROM space_folders WHERE space_id = ?", (space_id,))]
+
+
+
+
+def _find_target_space(conn, target_uid, cwd, name=None, index=None):
+    """按 cwd 路径 → space_folders 路径 → 同名（非无关项目）在目标库找存活分组"""
+    idx = index or SpaceIndex(conn, target_uid)
+    return idx.find_by_paths([cwd], name)
+
+
+def _copy_space_row(conn, src_space: dict, src_folders: list, target_uid: str, index=None):
+    """把源分组复制进目标库（在调用方事务内写，不 commit），返回 (new_id, row, folders)
+
+    - user_id 改写为 target_uid；**deleted_at 强制 -1（存活）**：源分组即使已软删，
+      复制出来的也是可用的新分组，否则复制完会话照样隐身、重复修复不断累积；
+    - 先构建完整字段再统一按目标 `cols` / `fcols` 交集过滤（旧写法先过滤再赋值会把
+      目标表不存在的列塞回 INSERT），空列直接抛错由调用方降级，不生成非法 SQL。
+    """
+    cols = _space_table_cols(conn, "spaces")
+    # 只带源里存在且非 None 的值：缺列交给目标列自己的 DEFAULT，显式塞 NULL 会
+    # 覆盖 DEFAULT 触发 NOT NULL 失败（如 pinned INTEGER NOT NULL DEFAULT 0）
+    fields = {c: src_space[c] for c in cols if c in src_space and src_space[c] is not None}
+    now_ms = int(datetime.now().timestamp() * 1000)
+    fields["user_id"] = target_uid
+    fields["deleted_at"] = -1
+    if not fields.get("name"):
+        fields["name"] = "(未命名分组)"
+    if "device_id" in cols:
+        fields["device_id"] = _resolve_local_device_id(conn, target_uid)
+    if "created_at" in cols and fields.get("created_at") is None:
+        fields["created_at"] = now_ms
+    if "updated_at" in cols and fields.get("updated_at") is None:
+        fields["updated_at"] = now_ms
+    new_id = str(src_space.get("id") or uuid.uuid4())
+    if conn.execute("SELECT 1 FROM spaces WHERE id = ?", (new_id,)).fetchone():
+        new_id = str(uuid.uuid4())
+    fields["id"] = new_id
+    row = {k: v for k, v in fields.items() if k in cols}
+    if not row or "id" not in row:
+        raise RuntimeError("目标 spaces 表结构与预期不兼容（缺少 id 列）")
+    conn.execute(
+        f"INSERT INTO spaces ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+        list(row.values()),
+    )
+    folders = []
+    if _has_space_table(conn, "space_folders"):
+        fcols = _space_table_cols(conn, "space_folders")
+        seen_fp = set()
+        for f in src_folders:
+            if not isinstance(f, dict):
+                continue
+            # 只取源里存在且非 None 的键（如源缺 sort_order/type 时交给目标 DEFAULT），
+            # 不能 .get(c) 把 NULL 显式塞进目标 NOT NULL DEFAULT 列触发 IntegrityError
+            raw_f = {c: f[c] for c in fcols if c in f and f[c] is not None}
+            raw_f["space_id"] = new_id
+            fp = raw_f.get("path")
+            if not fp or "space_id" not in fcols:
+                continue
+            key = _norm_fs_path(fp)
+            if key in seen_fp:
+                continue
+            seen_fp.add(key)
+            fr = {k: v for k, v in raw_f.items() if k in fcols}
+            conn.execute(
+                f"INSERT INTO space_folders ({','.join(fr)}) VALUES ({','.join('?' * len(fr))})",
+                list(fr.values()),
+            )
+            folders.append(fr)
+    if index is not None:
+        index.add_copied(row, folders)
+    return new_id, row, folders
+
+
+def _bump_space_activity(conn, space_row, activity):
+    if (activity and space_row and "last_activity_at" in space_row
+            and _to_int(space_row.get("last_activity_at")) < activity):
+        prev = space_row.get("last_activity_at")
+        conn.execute("UPDATE spaces SET last_activity_at = ? WHERE id = ?",
+                     (activity, space_row["id"]))
+        space_row["last_activity_at"] = activity
+        return prev, activity
+    return None
+
+
+def _remap_space_for_migrate(conn, src_ep, src_row, target_uid, bp, meta, index=None):
+    """迁移（跨版本或同版本归属转移/克隆）：把 session 的 space_id 重映射到目标账号分组
+
+    所有 DB 写入都在 conn 当前事务内（调用方已先执行 session 写入以打开隐式事务，
+    并用 SAVEPOINT 包住）；源分组快照与 meta 由本函数落盘。
+    """
+    original = src_row.get("space_id")
+    if not original:
+        meta["space_remap"] = {"action": "cleared", "original": original, "final": None}
+        return None
+    if not _has_space_table(conn, "spaces"):
+        meta["space_remap"] = {"action": "kept", "original": original, "final": original}
+        return original
+    idx = index or SpaceIndex(conn, target_uid)
+    # 读源版本/源分组行（用于复制名称与目录快照；复制出来一律存活）
+    src_space, src_folders = None, []
+    sconn = connect_ro(src_ep.db)
+    if sconn is not None:
+        try:
+            src_space = _read_space_row(sconn, original)
+            src_folders = _read_space_folders(sconn, original)
+        finally:
+            sconn.close()
+    # 跨账号隔离（评审 N14）：源会话若历史错挂了不属于其属主的分组，绝不复制该他人
+    # 分组的名称/目录，也不拿他人组名做同名匹配；只按会话自身 cwd 匹配目标分组。
+    src_owner = src_row.get("user_id") or ""
+    if src_space and src_space.get("user_id") != src_owner:
+        print("  ⚠️  源会话引用的分组属于其他账号，不复制其分组信息，仅按会话目录匹配目标分组")
+        src_space, src_folders = None, []
+    if src_space:
+        _atomic_write_text(bp / "src_space.json",
+                           json.dumps(src_space, ensure_ascii=False, indent=2,
+                                      default=_json_default))
+        _atomic_write_text(bp / "src_space_folders.json",
+                           json.dumps(src_folders, ensure_ascii=False, indent=2,
+                                      default=_json_default))
+
+    activity = _to_int(src_row.get("last_activity_at"))
+    cur = _read_space_row(conn, original)
+    if cur and cur.get("user_id") == target_uid and _space_alive(cur):
+        meta["space_remap"] = {"action": "kept", "original": original, "final": original}
+        return original
+
+    paths = [src_row.get("cwd")]
+    if src_space:
+        paths += [src_space.get("primary_folder_path"), src_space.get("create_folder_path")]
+        paths += [f.get("path") for f in src_folders]
+    match = idx.find_by_paths(paths, (src_space or {}).get("name"))
+    if match:
+        final = match["id"]
+        frag = {"action": "reused", "original": original, "final": final,
+                "name": match.get("name")}
+        bumped = _bump_space_activity(conn, match, activity)
+        if bumped:
+            frag["activity_prev"], frag["activity_set"] = bumped
+        meta["space_remap"] = frag
+        print(f"  🔀 分组归属：复用目标已有分组「{match.get('name')}」"
+              f"（{str(original)[:8]}… → {str(final)[:8]}…）")
+        return final
+    if src_space:
+        new_id, row, _ = _copy_space_row(conn, src_space, src_folders, target_uid, idx)
+        _bump_space_activity(conn, row, activity)
+        meta["space_remap"] = {"action": "copied", "original": original,
+                               "final": new_id, "copied_id": new_id,
+                               "name": row.get("name"), "owner": target_uid}
+        print(f"  📦 目标侧没有对应分组，已复制分组「{row.get('name')}」"
+              f"（{str(new_id)[:8]}…，归属目标账号）")
+        return new_id
+    meta["space_remap"] = {"action": "cleared", "original": original, "final": None}
+    print("  ⚠️  源分组在源库中已不存在且无法按路径匹配，space_id 置空"
+          "（对话将显示在未分组/最近列表）")
+    return None
+
+
+def _undo_space_remap(conn, meta, sid, rollback_problems):
+    """精确回滚的分组逆操作（在目标库事务内调用，不 commit）
+
+    调用方必须保证回滚当前会话行（sid / new_sid）已从复制组上摘除（删除或恢复原行），
+    否则保留的会话会悬空。
+    """
+    frag = meta.get("space_remap") or {}
+    action = frag.get("action")
+    if action == "copied" and frag.get("copied_id"):
+        if not _has_space_table(conn, "spaces"):
+            return
+        copied_id = frag["copied_id"]
+        others = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE space_id = ? AND id != ?",
+            (copied_id, sid),
+        ).fetchone()[0]
+        if others:
+            rollback_problems.append(
+                f"分组 {str(copied_id)[:8]}… 仍有 {others} 条其他会话引用，未删除（避免悬空）")
+            return
+        owner = frag.get("owner") or meta.get("target_user_id", "")
+        if owner:
+            cur = conn.execute("DELETE FROM spaces WHERE id = ? AND user_id = ?",
+                               (copied_id, owner))
+        else:
+            cur = conn.execute("DELETE FROM spaces WHERE id = ?", (copied_id,))
+        if cur.rowcount == 1:
+            if _has_space_table(conn, "space_folders"):
+                conn.execute("DELETE FROM space_folders WHERE space_id = ?", (copied_id,))
+            print(f"  ✅ 已删除迁移时复制的分组 {str(copied_id)[:8]}…")
+        else:
+            # spaces 主行没删成（已易主或已被删）：绝不能顺手删掉它的目录关联
+            still_there = conn.execute("SELECT 1 FROM spaces WHERE id = ?",
+                                       (copied_id,)).fetchone()
+            if still_there:
+                print(f"  ℹ️  分组 {str(copied_id)[:8]}… 归属已变更，保留分组及其目录关联未删")
+    elif action == "reused" and frag.get("final") and "activity_set" in frag:
+        if not _has_space_table(conn, "spaces"):
+            return
+        cur = conn.execute(
+            "UPDATE spaces SET last_activity_at = ? WHERE id = ? AND last_activity_at = ?",
+            (frag.get("activity_prev"), frag["final"], frag["activity_set"]))
+        if cur.rowcount:
+            print(f"  ✅ 已还原分组 {str(frag['final'])[:8]}… 的 last_activity_at")
+
+
+def repair_spaces(edition="both", assume_yes=False, dry_run=False, backup_root=None) -> bool:
+    """修复历史迁移遗留的失效分组引用（--repair-spaces），返回是否全部成功（供退出码）
+
+    每个版本修复前做整库快照（不覆盖已有备份目录）+ meta.json + 变更日志，落在
+    migrate_backups/repair_spaces/<tag>/，可直接用 `--rollback <tag>` 回滚。
+    """
+    names = ["domestic", "intl"] if edition == "both" else [edition]
+    other = {"domestic": "intl", "intl": "domestic"}
+    total_fixed = 0
+    total_found = 0
+    had_error = False
+    created_tags = []
+
+    for name in names:
+        ep = resolve_edition(name)
+        print()
+        print("=" * 70)
+        print(f"分组引用修复 —— {ep.label}")
+        print("=" * 70)
+        # 跳过判据看【数据库文件】是否存在（评审 N12）：只装了客户端或残留空目录但从未
+        # 登录生成 DB 时，默认 both 模式应视为「无需修复」跳过而非失败；显式点名某版本
+        # 却无库则明确报错非零退出，避免用户以为修过了该版本。
+        if not ep.db.exists():
+            if edition == "both":
+                print(f"  ⏭️  {ep.label} 无数据库（未安装或未登录，{ep.db}），无需修复，跳过")
+                continue
+            print(f"  ❌ 指定修复的版本 {ep.label} 数据库不存在：{ep.db}，未做任何修复")
+            had_error = True
+            continue
+        ro = connect_ro(ep.db)
+        if ro is None:
+            _warn_db_unreadable(ep)
+            print("  ❌ 无法以只读方式打开数据库，该版本未修复")
+            had_error = True
+            continue
+        spaces = {}
+        try:
+            # K06 / S-A#6：【先查 sessions 表】再判 spaces 表——空 SQLite 文件或误指向
+            # 其它非 WorkBuddy SQLite 文件时 sessions 也不存在，必须报错非零退出，
+            # 绝不能因「也没有 spaces 表」被当成旧客户端跳过报成功。
+            if not ro.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone():
+                print(f"  ❌ {ep.label} 数据库缺少 sessions 表（空库或非 WorkBuddy 库结构异常），该版本未修复")
+                had_error = True
+                continue
+            if not _has_space_table(ro, "spaces"):
+                print("  ⏭️  该版本没有 spaces 表（旧客户端），跳过")
+                continue
+            cols = [r[1] for r in ro.execute("PRAGMA table_info(sessions)").fetchall()]
+            if not cols:
+                print(f"  ❌ {ep.label} sessions 表列信息为空（读取异常），该版本未修复")
+                had_error = True
+                continue
+            if "space_id" not in cols:
+                print("  ⏭️  sessions 表没有 space_id 列（旧客户端），跳过")
+                continue
+            rows = [dict(zip(cols, r)) for r in ro.execute(
+                f"SELECT * FROM sessions WHERE space_id IS NOT NULL AND {_SESSION_ALIVE}")]
+            spcols = _space_table_cols(ro, "spaces")
+            for r in ro.execute("SELECT * FROM spaces"):
+                d = dict(zip(spcols, r))
+                spaces[d["id"]] = d
+            bad = []
+            for s in rows:
+                sp = spaces.get(s["space_id"])
+                if sp is None or sp.get("user_id") != s.get("user_id") or not _space_alive(sp):
+                    bad.append(s)
+        except sqlite3.Error as e:
+            print(f"  ❌ 读取会话/分组失败：{e}，该版本未修复")
+            had_error = True
+            continue
+        finally:
+            ro.close()
+        if not bad:
+            print("  ✅ 没有悬空/错挂/软删分组引用，无需修复")
+            continue
+        total_found += len(bad)
+        print(f"  发现 {len(bad)} 条对话的分组引用有问题：")
+        for s in bad:
+            sp = spaces.get(s["space_id"])
+            why = ("分组不存在" if sp is None
+                   else "分组属于其他账号" if sp.get("user_id") != s.get("user_id")
+                   else "分组已软删")
+            print(f"   {s['id'][:8]}…  {clip(str(s.get('title') or ''), 30)}  [{why}]")
+        if dry_run:
+            print("  [dry-run] 未做任何改动")
+            continue
+        if not assume_yes and not ask_yes_no(
+                f"\n  确认修复 {ep.label} 的 {len(bad)} 条对话？(y/N): "):
+            print("  已取消，未做任何改动")
+            _STATE["cancelled"] = True
+            return False
+
+        # 目录加序号循环且 exist_ok=False：同一秒重复执行也不覆盖上一份快照
+        ts = datetime.now().strftime("%Y%m%d%H%M%S")
+        base_root = (Path(backup_root) if backup_root else ep.backup_dir) / "repair_spaces"
+        root = base_root / f"{ts}_{name}"
+        seq = 2
+        try:
+            while True:
+                try:
+                    root.mkdir(parents=True, exist_ok=False)
+                    break
+                except FileExistsError:
+                    root = base_root / f"{ts}_{name}_{seq}"
+                    seq += 1
+        except OSError as e:
+            print(f"  ❌ 无法创建备份目录：{e}，未做任何改动")
+            had_error = True
+            continue
+        if not snapshot_db(ep.db, root / "snapshot.db"):
+            print("  ❌ 整库快照失败，未做任何改动")
+            try:
+                _atomic_write_text(root / "changes.json", json.dumps(
+                    {"edition": name, "status": "failed", "error": "snapshot_failed",
+                     "changes": []}, ensure_ascii=False, indent=2))
+            except OSError as e:
+                print(f"  ⚠️  快照失败日志 changes.json 写入失败（忽略，继续）：{e}")
+            had_error = True
+            continue
+        # 立即写可回滚 meta.json（kind=repair_spaces），即使后续写库中途崩掉也能回滚
+        tag = root.name
+        meta = {"version": 1, "kind": "repair_spaces", "tag": tag, "edition": name,
+                "created_at": datetime.now().isoformat(), "snapshot": "snapshot.db",
+                "fixed_count": 0}
+        # K17 / S-C#5(a)：首次写 meta 在写库 try 之外，必须单独捕获 OSError：
+        # 写失败时尚未写库，清理本次未生效快照（清不掉则留快照告警），记 had_error 后继续下一版本，
+        # 绝不异常逃逸中断 both 模式下后续版本的检查与汇总。
+        try:
+            _write_meta(root, meta)
+        except OSError as e:
+            print(f"  ❌ 无法写入备份 meta.json（{type(e).__name__}: {e}），未做任何数据库改动")
+            had_error = True
+            try:
+                shutil.rmtree(str(root))
+            except OSError as ce:
+                print(f"  ⚠️  未生效快照目录清理失败（保留供检查）：{root}（{ce}）")
+            continue
+        created_tags.append(tag)
+        # 写库前就把备份标签打到终端：即使后续发生未预期异常中断，用户手里也有快照标签可回滚
+        print(f"  📦 修复前快照已保存，备份标签：{tag}（可用 --rollback {tag} 回滚）")
+
+        oconn = None
+        conn = None
+        changes = []
+        committed = False
+        err_msg = None
+        post_err = None
+        ckpt_ok = True
+        left = 0
+        # ① 提交前写库 + commit：只有这一段失败才回滚事务（此时一定未生效）
+        try:
+            oconn = connect_ro(resolve_edition(other[name]).db)
+            conn = connect_rw(ep.db)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            idx_by_uid = {}   # 不同会话归属不同账号，按账号缓存 SpaceIndex
+            for s in bad:
+                sid, uid, old = s["id"], s["user_id"], s["space_id"]
+                lsp = spaces.get(old)
+                src_space, src_folders = None, []
+                if lsp is not None and lsp.get("user_id") == uid:
+                    src_space = lsp
+                    src_folders = _read_space_folders(conn, old)
+                elif lsp is None and oconn is not None:
+                    _cand_sp = _read_space_row(oconn, old)
+                    if _cand_sp is not None and _cand_sp.get("user_id") == uid:
+                        # 同账号跨版本：来源属主一致，可信
+                        src_space = _cand_sp
+                        src_folders = _read_space_folders(oconn, old)
+                    elif _cand_sp is not None:
+                        # 属主不同（评审 K07 / S-A#7）：正常跨版本换账号迁移属主确实会不同，
+                        # 不能一刀切禁止；但必须验证来源可信——分组已知目录路径与会话 cwd
+                        # 有目录相关性（相同或父子包含）才认定是随迁移携带的源分组，否则
+                        # 忽略他人分组名称与目录，只按 cwd 匹配本人组或置空。
+                        _cand_folders = _read_space_folders(oconn, old)
+                        _cwd_k = _norm_fs_path(s.get("cwd"))
+                        _cand_keys = {
+                            _norm_fs_path(p)
+                            for p in ([_cand_sp.get("primary_folder_path"), _cand_sp.get("create_folder_path")]
+                                      + [f.get("path") for f in _cand_folders])
+                            if _norm_fs_path(p)
+                        }
+                        def _related(k):
+                            return bool(_cwd_k and k) and (
+                                k == _cwd_k or k.startswith(_cwd_k + "/") or _cwd_k.startswith(k + "/"))
+                        if any(_related(k) for k in _cand_keys):
+                            src_space = _cand_sp
+                            src_folders = _cand_folders
+                        else:
+                            print(f"  ⚠️  {sid[:8]}… 在另一版本匹配到的同 id 分组属于其他账号且目录与当前会话无关，"
+                                  "已忽略其分组名称与目录，仅按会话路径匹配本人分组或置空")
+                idx = idx_by_uid.get(uid)
+                if idx is None:
+                    idx = SpaceIndex(conn, uid)
+                    idx_by_uid[uid] = idx
+                paths = [s.get("cwd")]
+                if src_space:
+                    paths += [src_space.get("primary_folder_path"), src_space.get("create_folder_path")]
+                    paths += [f.get("path") for f in src_folders]
+                match = idx.find_by_paths(paths, (src_space or {}).get("name"))
+                if match:
+                    final, action = match["id"], "reused"
+                    _bump_space_activity(conn, match, _to_int(s.get("last_activity_at")))
+                    sp_name = match.get("name")
+                elif src_space:
+                    final, row, folders = _copy_space_row(conn, src_space, src_folders, uid, index=idx)
+                    action = "copied"
+                    _bump_space_activity(conn, row, _to_int(s.get("last_activity_at")))
+                    sp_name = row.get("name")
+                else:
+                    final, action, sp_name = None, "cleared", None
+                conn.execute("UPDATE sessions SET space_id = ? WHERE id = ?", (final, sid))
+                changes.append({"session_id": sid, "title": s.get("title"),
+                                "old_space_id": old, "new_space_id": final,
+                                "action": action, "space_name": sp_name})
+            conn.commit()
+            committed = True
+        except (sqlite3.Error, RuntimeError, OSError) as e:
+            err_msg = f"{type(e).__name__}: {e}"
+            try:
+                if conn is not None and not committed:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+        finally:
+            if oconn is not None:
+                try:
+                    oconn.close()
+                except sqlite3.Error:
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+        # ② commit 成功后的收尾（checkpoint、只读复核、写 meta）：失败绝不能说「已回滚」，
+        #    也绝不能用 rollback() 假装撤销，meta.fixed_count 如实写已提交条数（N11）。
+        if committed:
+            meta["fixed_count"] = len(changes)
+            try:
+                _write_meta(root, meta)
+            except OSError as e:
+                post_err = f"更新 meta 失败（修改已提交生效）：{type(e).__name__}: {e}"
+            try:
+                _cc = connect_rw(ep.db)
+                try:
+                    ck_row = _cc.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if ck_row and len(ck_row) > 0 and ck_row[0] not in (0, -1):
+                        ckpt_ok = False
+                finally:
+                    _cc.close()
+            except sqlite3.Error as e:
+                ckpt_ok = False
+                post_err = post_err or f"提交后 checkpoint 异常：{type(e).__name__}: {e}"
+            ro2 = None
+            try:
+                ro2 = connect_ro(ep.db)
+                if ro2 is not None:
+                    left = ro2.execute(
+                        "SELECT COUNT(*) FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id "
+                        f"WHERE s.space_id IS NOT NULL AND (s.deleted_at IS NULL OR s.deleted_at = -1) "
+                        "AND (sp.id IS NULL OR sp.user_id IS NULL OR sp.user_id != s.user_id "
+                        "     OR (sp.deleted_at IS NOT NULL AND sp.deleted_at != -1))"
+                    ).fetchone()[0]
+                else:
+                    left = -1
+            except sqlite3.Error as e:
+                left = -1
+                post_err = post_err or f"提交后复核查询异常：{type(e).__name__}: {e}"
+            finally:
+                if ro2 is not None:
+                    ro2.close()
+            if left != 0 or not ckpt_ok:
+                post_err = post_err or f"提交后复核未通过（剩余无效引用 {left}，checkpoint_ok={ckpt_ok}）"
+
+        # 变更日志如实反映「是否已提交」：未提交回滚的 changes 写空列表，不误导排查。
+        # 写 changes.json 本身也必须在保护内：若提交后写盘 OSError 逃逸，会丢失
+        # 「已提交生效 / 回滚 tag」提示（复核问题 4）。
+        try:
+            _atomic_write_text(root / "changes.json", json.dumps(
+                {"edition": name, "tag": tag,
+                 "created_at": datetime.now().isoformat(),
+                 "status": ("ok" if (committed and not err_msg and post_err is None
+                                     and left == 0 and ckpt_ok) else "failed"),
+                 "committed": bool(committed),
+                 "rolled_back": bool(not committed),
+                 "error": err_msg or post_err,
+                 "changes": changes if committed else []}, ensure_ascii=False, indent=2))
+        except OSError as e:
+            if committed:
+                post_err = post_err or f"写 changes.json 失败（修改已提交生效）：{type(e).__name__}: {e}"
+            else:
+                print(f"  ⚠️  写 changes.json 失败（{e}）；事务已回滚未生效，快照标签：{tag}")
+
+        if not committed:
+            print(f"  ❌ 写库失败，未提交事务已回滚（{err_msg}），数据库未发生变更；快照保留：{tag}")
+            had_error = True
+            continue
+        if post_err:
+            had_error = True
+            print(f"  ❌ 数据库修改已提交生效（{len(changes)} 条），但收尾校验/元数据步骤异常：{post_err}")
+            print(f"     注意：修改并未回滚！如需撤销请执行：--rollback {tag}（快照位于 {root}）")
+            total_fixed += len(changes)
+            continue
+        # commit 成功后才打印每条 ✅
+        for ch in changes:
+            desc = {"reused": f"改挂到已有分组「{ch.get('space_name') or ''}」",
+                    "copied": f"复活/复制分组「{ch.get('space_name') or ''}」",
+                    "cleared": "置空（落在未分组）"}[ch["action"]]
+            print(f"  ✅ {ch['session_id'][:8]}… {clip(str(ch.get('title') or ''), 24)} → {desc}")
+        total_fixed += len(changes)
+        if left != 0 or not ckpt_ok:
+            had_error = True
+            print(f"  ❌ 修复后复核未通过（剩余无效引用 {left} 条，checkpoint_ok={ckpt_ok}）")
+        else:
+            print("  ✅ 验证通过：已无人引用的悬空/软删/他人分组引用")
+            print(f"  📦 快照与变更日志: {root}")
+            print(f"  回滚: python3 scripts/migrate_session.py --rollback {tag}")
+
+    print()
+    # had_error 优先于 dry_run 汇总：任一版本检查/修复失败都不能返回成功（评审 N12）
+    if had_error:
+        snap_tip = (f"已创建的备份快照标签：{', '.join(created_tags)}（可用 --rollback 回滚）"
+                    if created_tags else "本次未创建任何备份快照（未进入修复写入阶段或快照未建立）")
+        print(f"❌ 分组引用修复未全部完成：发现 {total_found} 条，已处理 {total_fixed} 条；"
+              f"详见上方 ❌/⚠️ 说明（{snap_tip}）")
+        return False
+    if dry_run and total_found:
+        print(f"🔎 共发现 {total_found} 条对话的分组引用待修复（dry-run 未做任何改动）；"
+              "去掉 --dry-run 执行修复")
+        return True
+    elif total_fixed:
+        print(f"✅ 共修复 {total_fixed} 条对话的分组引用；"
+              "重新打开客户端即可在分组/最近里看到它们")
+        return True
+    else:
+        print("✅ 没有需要修复的对话")
+        return True
+
+
+def _check_db_file_valid(db_file: Path, required_sid=None) -> tuple:
+    """校验数据库文件有效且含 sessions 表（只读 quick_check；finally 确保关闭连接）"""
+    try:
+        if not db_file.exists() or db_file.stat().st_size == 0:
+            return False, "文件不存在或为空"
+    except OSError as e:
+        return False, str(e)
+    conn = None
+    try:
+        # 被校验的都是独立快照/临时副本（不依赖外部热 WAL），immutable=1 保证只读
+        # 且不生成 -shm/-wal 边车文件，杜绝正式目录残留临时边车（复核问题 1）。
+        conn = sqlite3.connect(db_file.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        if not row or row[0] != "ok":
+            return False, f"PRAGMA quick_check 返回 {row!r}"
+        has_sess = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
+        if not has_sess:
+            return False, "数据库中没有 sessions 表（不是有效的 WorkBuddy 库快照）"
+        if required_sid is not None and not conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ?", (required_sid,)).fetchone():
+            return False, "快照缺少待恢复的源会话"
+        return True, "ok"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _rollback_repair(bp: Path, meta: dict, assume_yes=False) -> bool:
+    """回滚一次 --repair-spaces（用修复前的整库快照原子还原该版本 DB）
+
+    中断安全顺序（评审 K03 / S-A#3）：
+      1. 覆盖前先只读校验 snapshot.db（immutable=1 不产生边车），无效直接拒绝；
+      2. 为当前库创建【唯一递增命名】保护快照 prefull_rollback[_N].db（绝不覆盖上次保护快照）；
+      3. 先把快照复制到目标同目录临时文件并校验；
+      4. 【关键】移动边车之前先对当前正式库执行 wal_checkpoint(TRUNCATE)（busy 则拒绝回滚），
+         把所有已提交 WAL 数据落盘进正式主库：此后即使在移走边车与 os.replace 之间发生
+         强杀/断电（不经 except），正式库主文件本身也已包含全部已提交数据，绝不丢 WAL；
+      5. 边车移到带 PID 的唯一名（启动时先恢复上次可能遗留的未归位边车），异常捕获覆盖
+         BaseException（含 KeyboardInterrupt/SystemExit）把边车移回原位；仅 replace 成功后删旧边车。
+    """
+    name = meta.get("edition")
+    if name not in ("domestic", "intl"):
+        print("❌ 修复备份 meta 缺少有效的 edition 字段，无法回滚")
+        sys.exit(1)
+    ep = resolve_edition(name)
+    snap = bp / "snapshot.db"
+    print("=" * 70)
+    print("分组引用修复回滚")
+    print("=" * 70)
+    print(f"  备份标签: {bp.name}   版本: {ep.label}")
+    print("  ⚠️  会用修复前的整库快照还原该版本 workbuddy.db："
+          "修复之后产生的其他新数据会一并丢失（当前库会先自动另存保护快照）。")
+
+    ok_snap, why_snap = _check_db_file_valid(snap)
+    if not ok_snap:
+        print(f"❌ 快照文件无效（{why_snap}）：{snap}")
+        print("   已拒绝回滚，当前正式数据库未做任何改动。")
+        sys.exit(1)
+    if not assume_yes and not ask_yes_no("  确认回滚？(y/N): "):
+        print("已取消")
+        _STATE["cancelled"] = True
+        return False
+
+    if not _restore_db_snapshot(bp, snap, ep, "prefull_rollback"):
+        return False
+    print(f"✅ 已把 {ep.label} 数据库还原到修复前快照")
+    return True
+
+
+def _restore_db_snapshot(bp, snap, ep, pre_name):
+    """调用者已校验快照。保护当前库并在同一文件系统原子替换，两版边车分开管理。"""
+    side_prefix = f"rollback-{ep.name}-sidecar" if pre_name != "prefull_rollback" else "rollback-repair-sidecar"
+    for suffix in ("-wal", "-shm"):
+        live_side = Path(str(ep.db) + suffix)
+        for leftover in bp.glob(f"{side_prefix}*{suffix}"):
+            try:
+                if leftover.exists() and not live_side.exists():
+                    shutil.move(str(leftover), str(live_side))
+                    print(f"  🔧 已把上次中断遗留的 {leftover.name} 移回原位")
+            except OSError as e:
+                print(f"  ⚠️  上次遗留边车移回失败（{e}），请检查 {bp}")
+
+    # 给当前正式库建【唯一命名】保护快照（不删除/覆盖任何旧保护快照）
+    pre_snap = None
+    if ep.db.exists():
+        pre_snap = _unique_prefull_path(bp, pre_name)
+        if not snapshot_db(ep.db, pre_snap):
+            print(f"❌ 无法为当前 {ep.label} 正式库创建保护快照，已中止回滚（正式库未改动）。")
+            return False
+        ok_pre, why_pre = _check_db_file_valid(pre_snap)
+        if not ok_pre:
+            print(f"❌ 当前库保护快照校验失败（{why_pre}），已中止回滚（正式库未改动）。")
+            return False
+        print(f"  ✅ 当前库保护快照已保存：{pre_snap.name}")
+
+    tmp_db = ep.db.parent / (ep.db.name + f".restore-tmp-{os.getpid()}")
+    sidecars_moved = []
+    _side_tag = f"{os.getpid()}-{datetime.now().strftime('%H%M%S%f')}"
+
+    def _restore_sidecars():
+        bad_back = []
+        for tmp_side, orig_side in reversed(sidecars_moved):
+            if not tmp_side.exists():
+                continue
+            try:
+                # 若目标位置已有同名文件（罕见），不覆盖已有数据
+                if orig_side.exists():
+                    shutil.move(str(tmp_side), str(bp / (orig_side.name + f".orphan-{_side_tag}")))
+                else:
+                    shutil.move(str(tmp_side), str(orig_side))
+            except OSError as be:
+                bad_back.append(f"{orig_side.name}：{be}")
+        sidecars_moved.clear()
+        return bad_back
+
+    replace_ok = False
+    try:
+        for tmp_side_path in (tmp_db, Path(str(tmp_db) + "-wal"), Path(str(tmp_db) + "-shm")):
+            if tmp_side_path.exists():
+                tmp_side_path.unlink()
+        shutil.copy2(str(snap), str(tmp_db))
+        ok_tmp, why_tmp = _check_db_file_valid(tmp_db)
+        if not ok_tmp:
+            raise RuntimeError(f"临时还原库校验失败：{why_tmp}")
+
+        # 【核心】先把当前正式库已提交的 WAL checkpoint 落盘进主文件！
+        # busy（客户端持锁）时绝不继续移边车，直接中止回滚，保证主库独立完整。
+        if ep.db.exists():
+            _ck_conn = connect_rw(ep.db)
+            try:
+                _ck_row = _ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if _ck_row and int(_ck_row[0] or 0) != 0:
+                    raise RuntimeError("当前库 WAL checkpoint 被占用（busy），请先关闭客户端再回滚")
+            finally:
+                _ck_conn.close()
+
+        # checkpoint 后 WAL 已为空（0 字节），移走边车仅防新库重放旧日志：
+        # 即便在下一步前被强杀/断电，正式库主文件也已包含全部已提交数据。
+        for suffix in ("-wal", "-shm"):
+            side_src = Path(str(ep.db) + suffix)
+            if not side_src.exists():
+                continue
+            side_tmp = bp / f"{side_prefix}-{_side_tag}{suffix}"
+            shutil.move(str(side_src), str(side_tmp))
+            sidecars_moved.append((side_tmp, side_src))
+        os.replace(str(tmp_db), str(ep.db))
+        replace_ok = True
+    except BaseException as e:
+        bad_back = _restore_sidecars()
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            print(f"\n⚠️  回滚被中断（{type(e).__name__}）：正在恢复原库边车状态…")
+            raise
+        print(f"❌ 还原快照失败：{type(e).__name__}: {e}")
+        if bad_back:
+            print("   ⚠️  部分边车未能移回原位（已尝试保留到备份目录）：")
+            for fb in bad_back:
+                print(f"      · {fb}")
+            if pre_snap is not None:
+                print(f"   当前库保护快照：{pre_snap}")
+        else:
+            print("   原库状态已恢复完整（未替换主文件或边车已归位）。")
+        return False
+    finally:
+        for leftover in (tmp_db, Path(str(tmp_db) + "-wal"), Path(str(tmp_db) + "-shm")):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+        if replace_ok:
+            # 替换成功后才删除已移走的旧 -wal/-shm（它们属于旧库，绝不能重放到新快照上）
+            for side_tmp, _orig in sidecars_moved:
+                try:
+                    if side_tmp.exists():
+                        side_tmp.unlink()
+                except OSError as e:
+                    print(f"  ⚠️  旧边车备份文件清理失败（在备份目录内，不影响新库）：{side_tmp}（{e}）")
+            sidecars_moved.clear()
+
+    ro = None
+    try:
+        # 刚替换的独立主库不依赖 WAL，复核时也不重建边车。
+        ro = sqlite3.connect(ep.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+        ro.execute("SELECT COUNT(*) FROM sessions").fetchone()
+    except (RuntimeError, sqlite3.Error) as e:
+        print(f"❌ 还原后复核失败：{e}；可从保护快照恢复：{pre_snap}")
+        return False
+    finally:
+        if ro is not None:
+            ro.close()
+    return True
+
+
 # ---------------------------------------------------------------- 迁移执行
 
 
@@ -2342,6 +3383,9 @@ def do_migrate(src_ep, dst_ep, sid, mode="move", on_conflict="ask",
         print(f"❌ 源版本（{src_ep.label}）中找不到对话: {sid}")
         sys.exit(1)
     sid = src_row["id"]
+    if not _is_safe_id_component(sid):
+        print(f"❌ 源会话 id 含非法路径成分，拒绝迁移：{sid!r}")
+        sys.exit(1)
 
     if src_ep.name == dst_ep.name and src_ep.db == dst_ep.db:
         return _migrate_intra(src_ep, src_row, target_uid, dry_run, assume_yes, mode,
@@ -2426,6 +3470,28 @@ def _migrate_intra(ep, src_row, target_uid, dry_run, assume_yes, mode="move",
                 f"UPDATE 预期改动 1 行，实际改动 {updated} 行"
                 f"（对话 {sid} 可能已被删除或被并发修改），已回滚、未做任何改动"
             )
+        # 同版本跨账号归属转移也要把分组改挂到目标账号名下（否则会话归 B、分组仍归 A）
+        if src_row.get("space_id") and "space_id" in table_columns(conn, "sessions"):
+            meta = json.loads((bp / "meta.json").read_text(encoding="utf-8"))
+            conn.execute("SAVEPOINT space_remap")
+            try:
+                final_space = _remap_space_for_migrate(
+                    conn, ep, src_row, target_uid, bp, meta)
+                conn.execute("UPDATE sessions SET space_id = ? WHERE id = ?",
+                             (final_space, sid))
+                conn.execute("RELEASE space_remap")
+            except sqlite3.Error as e:
+                try:
+                    conn.execute("ROLLBACK TO space_remap")
+                    conn.execute("RELEASE space_remap")
+                except sqlite3.Error:
+                    pass
+                conn.execute("UPDATE sessions SET space_id = NULL WHERE id = ?", (sid,))
+                meta["space_remap"] = {"action": "cleared",
+                                       "original": src_row.get("space_id"),
+                                       "final": None, "error": str(e)}
+                print(f"  ⚠️  分组重映射失败（{e}）：space_id 置空，落在目标账号未分组")
+            _write_meta(bp, meta)
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         n = conn.execute(
@@ -2579,6 +3645,7 @@ def _clone_intra(ep, src_row, target_uid, dry_run, assume_yes, backup_root=None)
     print(f"\n  📦 备份: {bp.name}")
 
     conn = connect_rw(ep.db)
+    committed_dst = False
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         cols = table_columns(conn, "sessions")
@@ -2595,22 +3662,59 @@ def _clone_intra(ep, src_row, target_uid, dry_run, assume_yes, backup_root=None)
             f"INSERT INTO sessions ({','.join(ks)}) VALUES ({','.join('?' * len(ks))})",
             [row[k] for k in ks],
         )
+        # 克隆副本归属目标账号：space_id 也重映射到目标名下分组（不继承源账号分组）
+        if src_row.get("space_id") and "space_id" in cols:
+            conn.execute("SAVEPOINT space_remap")
+            try:
+                final_space = _remap_space_for_migrate(
+                    conn, ep, src_row, target_uid, bp, meta)
+                conn.execute("UPDATE sessions SET space_id = ? WHERE id = ?",
+                             (final_space, new_sid))
+                conn.execute("RELEASE space_remap")
+            except sqlite3.Error as e:
+                try:
+                    conn.execute("ROLLBACK TO space_remap")
+                    conn.execute("RELEASE space_remap")
+                except sqlite3.Error:
+                    pass
+                conn.execute("UPDATE sessions SET space_id = NULL WHERE id = ?", (new_sid,))
+                meta["space_remap"] = {"action": "cleared",
+                                       "original": src_row.get("space_id"),
+                                       "final": None, "error": str(e)}
+                print(f"  ⚠️  副本分组重映射失败（{e}）：space_id 置空")
+            _write_meta(bp, meta)
 
-        cur = conn.execute("SELECT * FROM session_usage WHERE session_id = ?", (sid,))
-        u = cur.fetchone()
-        if u:
-            ucols = [d[0] for d in cur.description]
-            urow = dict(zip(ucols, u))
-            urow["session_id"] = new_sid
-            ks2 = [k for k in urow if k in ucols]
-            conn.execute(
-                f"INSERT OR REPLACE INTO session_usage ({','.join(ks2)}) "
-                f"VALUES ({','.join('?' * len(ks2))})",
-                [urow[k] for k in ks2],
-            )
+        if _has_usage_table(conn):
+            cur = conn.execute("SELECT * FROM session_usage WHERE session_id = ?", (sid,))
+            u = cur.fetchone()
+            if u:
+                ucols = [d[0] for d in cur.description]
+                urow = dict(zip(ucols, u))
+                urow["session_id"] = new_sid
+                ks2 = [k for k in urow if k in ucols]
+                if ks2:
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO session_usage ({','.join(ks2)}) "
+                        f"VALUES ({','.join('?' * len(ks2))})",
+                        [urow[k] for k in ks2],
+                    )
+        else:
+            print("  ℹ️  当前库没有 session_usage 表，跳过克隆用量记录")
         conn.commit()
+        committed_dst = True
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         n = conn.execute("SELECT COUNT(*) FROM sessions WHERE id = ?", (new_sid,)).fetchone()[0]
+    except Exception:
+        if not committed_dst:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            shutil.rmtree(str(bp), ignore_errors=True)
+            global _LAST_CREATED_BP
+            if _LAST_CREATED_BP == bp.name:
+                _LAST_CREATED_BP = ""
+        raise
     finally:
         conn.close()
     print()
@@ -2668,9 +3772,9 @@ def _clone_intra(ep, src_row, target_uid, dry_run, assume_yes, backup_root=None)
     if leftovers:
         print(f"  ⚠️  以下文件的 sessionId 字段仍是旧值，请人工确认：{', '.join(leftovers)}")
 
-    src_tasks = ep.tasks_dir / sid
+    src_tasks = _safe_task_path(ep.tasks_dir, sid)
     if src_tasks.exists():
-        dst_tasks = ep.tasks_dir / new_sid
+        dst_tasks = _safe_task_path(ep.tasks_dir, new_sid)
         if dst_tasks.exists() and not remove_path(dst_tasks):
             raise RuntimeError(f"清理已存在的目标任务目录 {new_sid[:8]}… 失败（请执行回滚）")
         if copy_tree(src_tasks, dst_tasks):
@@ -2780,12 +3884,36 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
                 print(f"\n  → 将删除目标中的旧对话 {d_info.session_id[:8]}…，"
                       f"并以源 id {sid[:8]}… 写入（保证正文文件与 id 一致）")
 
+    # 正文保护（评审 N05）：源会话缺主 .jsonl 时若覆盖，目标原有 <sid>.jsonl 会被当成
+    # 「源里多余文件」清掉（软冲突还会删 override_row 的正文），留下空会话还报成功。
+    src_has_main_jsonl = any(f.is_file() and f.name == f"{sid}.jsonl" for f in src_info.files)
+    dst_existing_now = find_project_files(dst_ep, sid)
+    dst_has_jsonl_now = any(f.is_file() and f.name == f"{sid}.jsonl" for f in dst_existing_now)
+    loss_targets = []
+    if dst_row is not None:
+        loss_targets.append("目标同 id 会话")
+    if dst_has_jsonl_now:
+        loss_targets.append("目标已有正文 .jsonl")
+    if override_row is not None:
+        loss_targets.append(f"软冲突待删旧对话 {str(override_row.get('id'))[:8]}…")
+    if not src_has_main_jsonl and loss_targets:
+        print(f"\n  ⛔ 源会话缺少主正文 .jsonl，而目标存在{'、'.join(loss_targets)}："
+              "迁移会删除目标原有正文并留下空会话，已拒绝执行。")
+        if dry_run:
+            print("  [dry-run] 未做任何改动，但预检未通过（存在缺正文拒绝覆盖项），退出码非 0")
+            sys.exit(1)
+        raise RuntimeError("源会话缺少正文 .jsonl，拒绝破坏性覆盖目标已有对话（源与目标均未改动）")
+    if not src_has_main_jsonl:
+        print("  ⚠️  源会话缺少主正文 .jsonl，写入后目标可能只有库记录而无正文文件")
+
     # 计划摘要
     files = src_info.files
     steps = [
         f"目标库插入 session 行（user_id 改写为 {target_uid[:12]}…）",
         f"复制 {len(files)} 个正文文件，共 {fmt_size(src_info.file_size)}",
     ]
+    if src_row.get("space_id"):
+        steps.append("重映射分组归属（space_id → 目标账号名下分组，无对应分组时复制源分组）")
     if override_row:
         steps.append(f"删除目标中的旧对话 {str(override_row['id'])[:8]}…（标题重复）")
     if src_info.has_tasks:
@@ -2830,6 +3958,7 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
     # 写入目标库
     print("\n🔄 写入目标版本...")
     conn = connect_rw(dst_ep.db)
+    committed_dst = False
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         dst_cols = table_columns(conn, "sessions")
@@ -2854,27 +3983,106 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
                 if c not in cols and c in _old_d:
                     cols.append(c)
                     values.append(_old_d[c])
+
         conn.execute(
             f"INSERT OR REPLACE INTO sessions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
             values,
         )
 
-        # usage
+        # 分组（spaces）重映射：仅当源行真的带非空 space_id 且目标有该列时才跑。
+        # 若源库较老没有 space_id 列，上面已用目标原行的 space_id 回填保留，绝不能
+        # 再拿源里的 None 去 UPDATE NULL 清掉目标原有分组。
+        committed_dst = False
+        if src_row.get("space_id") and "space_id" in dst_cols:
+            conn.execute("SAVEPOINT space_remap")
+            try:
+                final_space = _remap_space_for_migrate(
+                    conn, src_ep, src_row, target_uid, bp, meta)
+                conn.execute("UPDATE sessions SET space_id = ? WHERE id = ?",
+                             (final_space, sid))
+                conn.execute("RELEASE space_remap")
+            except sqlite3.Error as e:
+                # 只对数据库 SQL 异常做 SAVEPOINT 回滚降级（评审 K12 / S-B#1）；
+                # meta 写盘等非 SQL 异常不吞，交由外层统一回滚整笔 INSERT，绝不清成 NULL 半截提交。
+                try:
+                    conn.execute("ROLLBACK TO space_remap")
+                    conn.execute("RELEASE space_remap")
+                except sqlite3.Error:
+                    pass
+                conn.execute("UPDATE sessions SET space_id = NULL WHERE id = ?", (sid,))
+                meta["space_remap"] = {"action": "cleared",
+                                       "original": src_row.get("space_id"),
+                                       "final": None, "error": str(e)}
+                print(f"  ⚠️  分组重映射失败（{e}）：space_id 置空，对话将显示在未分组")
+            _write_meta(bp, meta)
+        elif "space_id" in dst_cols:
+            # 源行未提供 space_id（老源库无该列等）：上面已用目标原行回填保留。
+            # 但回填值仍须属于目标账号且存活（评审 N10）；若已软删/悬空/属于他人，
+            # 按会话 cwd 匹配目标存活组改挂，匹配不到置空，避免继续隐身。
+            _r_sp = conn.execute("SELECT space_id, cwd FROM sessions WHERE id = ?", (sid,)).fetchone()
+            _cur_sp, _cur_cwd = (_r_sp[0], _r_sp[1]) if _r_sp else (None, None)
+            if _cur_sp:
+                _sp_chk = _read_space_row(conn, _cur_sp)
+                if not (_sp_chk and _sp_chk.get("user_id") == target_uid and _space_alive(_sp_chk)):
+                    conn.execute("SAVEPOINT space_remap_backfill")
+                    try:
+                        _m_b = SpaceIndex(conn, target_uid).find_by_paths(
+                            [_cur_cwd or src_row.get("cwd")], None)
+                        if _m_b:
+                            _fb = _m_b["id"]
+                            _fr = {"action": "reused", "original": _cur_sp, "final": _fb,
+                                   "name": _m_b.get("name"), "reason": "target_backfill_invalid"}
+                            _bp_act = _bump_space_activity(conn, _m_b, _to_int(src_row.get("last_activity_at")))
+                            if _bp_act:
+                                _fr["activity_prev"], _fr["activity_set"] = _bp_act
+                            print(f"  🔧 目标原回填分组已失效，已改挂目标存活分组「{_m_b.get('name')}」")
+                        else:
+                            _fb = None
+                            _fr = {"action": "cleared", "original": _cur_sp, "final": None,
+                                   "reason": "target_backfill_invalid"}
+                            print("  🔧 目标原回填分组已失效且无匹配存活组，space_id 置空（落未分组）")
+                        conn.execute("UPDATE sessions SET space_id = ? WHERE id = ?", (_fb, sid))
+                        conn.execute("RELEASE space_remap_backfill")
+                    except sqlite3.Error as e:
+                        # K12 / S-B#1：RELEASE 之后绝不再做 SQL 回滚尝试；meta 写入移到 SAVEPOINT try 之外
+                        try:
+                            conn.execute("ROLLBACK TO space_remap_backfill")
+                            conn.execute("RELEASE space_remap_backfill")
+                        except sqlite3.Error:
+                            pass
+                        conn.execute("UPDATE sessions SET space_id = NULL WHERE id = ?", (sid,))
+                        _fr = {"action": "cleared", "original": _cur_sp,
+                               "final": None, "reason": "target_backfill_invalid",
+                               "error": str(e)}
+                    # _write_meta 在 SAVEPOINT try 块外：即使写 meta 抛 OSError，也不会把已回填/改挂的
+                    # 分组清成 NULL 再提交；由外层未提交事务统一回滚本次 INSERT 并清理未生效备份。
+                    meta["space_remap"] = _fr
+                    _write_meta(bp, meta)
+
+        # usage（评审 K08 / S-A#8、S-C#3：两侧库都判 _has_usage_table 与列交集非空才写，
+        # 老库没有 session_usage 表时正常跳过，绝不生成空列 INSERT 或报 SQL 语法错误）
         sconn = connect_ro(src_ep.db)
         if sconn is not None:
             try:
-                r = sconn.execute(
-                    "SELECT * FROM session_usage WHERE session_id = ?", (src_row["id"],)
-                ).fetchone()
-                if r:
-                    ucols = table_columns(sconn, "session_usage")
-                    urow = dict(zip(ucols, r))
-                    urow["session_id"] = sid
-                    dcols = [c for c in urow.keys() if c in table_columns(conn, "session_usage")]
-                    conn.execute(
-                        f"INSERT OR REPLACE INTO session_usage ({','.join(dcols)}) VALUES ({','.join('?' * len(dcols))})",
-                        [urow[c] for c in dcols],
-                    )
+                if _has_usage_table(sconn):
+                    r = sconn.execute(
+                        "SELECT * FROM session_usage WHERE session_id = ?", (src_row["id"],)
+                    ).fetchone()
+                    if r:
+                        if not _has_usage_table(conn):
+                            print("  ℹ️  目标库没有 session_usage 表：会话正常迁移，用量记录跳过")
+                        else:
+                            ucols = table_columns(sconn, "session_usage")
+                            urow = dict(zip(ucols, r))
+                            urow["session_id"] = sid
+                            dcols = [c for c in urow.keys() if c in table_columns(conn, "session_usage")]
+                            if dcols:
+                                conn.execute(
+                                    f"INSERT OR REPLACE INTO session_usage ({','.join(dcols)}) VALUES ({','.join('?' * len(dcols))})",
+                                    [urow[c] for c in dcols],
+                                )
+                            else:
+                                print("  ⚠️  源用量列与目标 session_usage 表无交集，用量记录未写入")
             finally:
                 sconn.close()
 
@@ -2922,7 +4130,8 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
         override_files = []
         if override_row:
             ov_id = override_row["id"]
-            conn.execute("DELETE FROM session_usage WHERE session_id = ?", (ov_id,))
+            if _has_usage_table(conn):
+                conn.execute("DELETE FROM session_usage WHERE session_id = ?", (ov_id,))
             conn.execute("DELETE FROM sessions WHERE id = ?", (ov_id,))
             override_files = find_project_files(dst_ep, ov_id)
             meta["override_deleted"] = True
@@ -2940,6 +4149,8 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
             # 不清理会让 --backups 多出一条 applied=[] 的假备份
             # （migrate.py / migrate_project.py 的同类失败都会清半成品）
             shutil.rmtree(str(bp), ignore_errors=True)
+            global _LAST_CREATED_BP
+            _LAST_CREATED_BP = ""
             # 写入没生效还继续复制正文、move 模式还会删源 → 「目标没写进去、源被删了」。
             # 与 _migrate_intra() 的 rowcount != 1 直接 rollback + raise 保持同一口径。
             raise RuntimeError(
@@ -2947,6 +4158,7 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
                 "源数据未被删除"
             )
         conn.commit()
+        committed_dst = True
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         meta["target_overwritten"] = dst_row is not None
         _write_meta(bp, meta)
@@ -2962,6 +4174,18 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
                 print("     通常是仍被客户端 / 索引服务占用；这些文件已备份，"
                       "回滚会原样还原，也可手动清理")
             _write_meta(bp, meta)
+    except Exception:
+        # commit 前任何异常：目标事务回滚、源未删除（源删在目标 commit 之后）→ 本次备份
+        # 从未生效，清理备份目录避免 --backups 多出假备份或误导用户回滚（评审 K08 / S-C#3）
+        if not committed_dst:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            shutil.rmtree(str(bp), ignore_errors=True)
+            if _LAST_CREATED_BP == bp.name:
+                _LAST_CREATED_BP = ""
+        raise
     finally:
         conn.close()
 
@@ -3034,9 +4258,9 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
                       f"可手动删除）")
 
     # 任务数据
-    src_tasks = src_ep.tasks_dir / src_row["id"]
+    src_tasks = _safe_task_path(src_ep.tasks_dir, src_row["id"])
     if src_tasks.exists():
-        dst_tasks = dst_ep.tasks_dir / sid
+        dst_tasks = _safe_task_path(dst_ep.tasks_dir, sid)
         if dst_tasks.exists() and not remove_path(dst_tasks):
             # 顶层只捕 RuntimeError / sqlite3.Error，裸 OSError 会直接变 traceback，
             # 而此时数据库已经 commit、正文也复制完了 —— 必须给出可操作的回滚提示。
@@ -3053,23 +4277,51 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
     # move：删除源
     if mode == "move":
         print("\n🧹 删除源版本数据（move 模式）...")
+        # 同事务内先 DELETE（不 commit）→ 核对 rowcount==1 → 落盘 meta source_deleted=True
+        # → commit。DELETE 被触发器/约束拒绝或写 meta 失败时 rollback 源事务并复位 meta，
+        # 绝不留下「源未删但 meta 标已删」的假标记（评审 N07）；回滚侧还会实查源库行兜底。
         conn = connect_rw(src_ep.db)
+        committed_src = False
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.execute("DELETE FROM session_usage WHERE session_id = ?", (src_row["id"],))
-            conn.execute("DELETE FROM sessions WHERE id = ?", (src_row["id"],))
-            conn.commit()
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            left = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE id = ?", (src_row["id"],)
-            ).fetchone()[0]
-            if not _report_verify("源 session 行已删除", left, expect=0):
-                raise RuntimeError(
-                    "源 session 行未删除（预期 0 行），已中止；请用 --rollback 撤销")
+            if _has_usage_table(conn):
+                conn.execute("DELETE FROM session_usage WHERE session_id = ?", (src_row["id"],))
+            cur_del = conn.execute("DELETE FROM sessions WHERE id = ?", (src_row["id"],))
+            if cur_del.rowcount != 1:
+                raise RuntimeError(f"源 session 删除影响行数为 {cur_del.rowcount}（预期 1）")
             meta["source_deleted"] = True
             _write_meta(bp, meta)
+            conn.commit()
+            committed_src = True
+        except Exception as e:
+            if not committed_src:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            meta["source_deleted"] = bool(committed_src)
+            try:
+                _write_meta(bp, meta)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"源删除失败（源事务已回滚，源会话仍在）：{type(e).__name__}: {e}；"
+                f"目标侧可用备份回滚：python3 scripts/migrate_session.py --rollback {bp.name} --yes"
+            ) from e
         finally:
             conn.close()
+        # commit 成功后清理旧 WAL 并只读复核源行确实已删
+        _rc = connect_rw(src_ep.db)
+        try:
+            _rc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            _rc.close()
+        _ex_after = _session_exists_in_db(src_ep.db, src_row["id"])
+        left = 1 if _ex_after is True else (0 if _ex_after is False else -1)
+        if not _report_verify("源 session 行已删除", left, expect=0):
+            raise RuntimeError(
+                f"源 session 行删除复核未通过；备份标签 {bp.name}，"
+                f"可执行 --rollback {bp.name} 回滚本次迁移")
         for f in src_info.files:
             if f.exists():
                 kind = "目录" if f.is_dir() else "文件"  # 需在删除前判断
@@ -3111,6 +4363,13 @@ def _migrate_cross(src_ep, dst_ep, src_row, mode, on_conflict,
     print(f"  方向:   {src_ep.label} → {dst_ep.label}（{mode}）")
     print(f"  备份:   {bp}")
     print(f"  回滚:   python3 scripts/migrate_session.py --rollback {bp.name}")
+    _sr = meta.get("space_remap") or {}
+    if _sr.get("action") == "reused":
+        print(f"  分组:   已挂到目标版本的「{_sr.get('name')}」分组")
+    elif _sr.get("action") == "copied":
+        print(f"  分组:   已复制「{_sr.get('name')}」分组到目标版本")
+    elif _sr.get("action") == "cleared":
+        print("  分组:   未能匹配分组，对话落在未分组（最近列表可见）")
     print(f"\n  现在可以重新打开 {dst_ep.label} 客户端，即可看到该对话。")
 
 
@@ -3325,6 +4584,10 @@ def main():
                         help="只在【进程检测本身失败】时放行（比 --force 温和）："
                              "真检测到客户端仍在运行照样拦下来")
     parser.add_argument("--backups", action="store_true", help="列出可回滚的备份")
+    parser.add_argument("--repair-spaces", nargs="?", const="both",
+                        choices=["domestic", "intl", "both"], default=None, metavar="EDITION",
+                        help="修复历史迁移遗留的悬空分组引用（space_id）：对话能搜到、"
+                             "能继续，但分组/最近里不显示。可选 domestic/intl/both，默认 both")
     parser.add_argument("--rollback", help="回滚指定备份（标签或前缀）")
     parser.add_argument("--full", action="store_true", help="与 --rollback 配合：整库恢复")
     parser.add_argument("--backup-dir",
@@ -3370,6 +4633,17 @@ def main():
             sys.exit(2)
         if not rollback(args.rollback, args.backup_dir, full=args.full, assume_yes=args.yes):
             # 用户取消：非零退出，自动化才能区分「取消」与「回滚成功」
+            sys.exit(1)
+        return
+
+    if args.repair_spaces:
+        # 修复要改库（UPDATE sessions / INSERT spaces），与迁移同一风险口径：
+        # 客户端持锁时内存缓存可能把修复结果覆盖回去，必须先关闭客户端
+        if not args.dry_run and not require_clients_closed(
+                args.force, assume_closed=args.assume_clients_closed):
+            sys.exit(2)
+        if not repair_spaces(args.repair_spaces, assume_yes=args.yes,
+                             dry_run=args.dry_run, backup_root=args.backup_dir):
             sys.exit(1)
         return
 
@@ -3436,20 +4710,26 @@ if __name__ == "__main__":
     except RuntimeError as e:
         # 备份/复制阶段的业务性中止：给出人话提示，不打 traceback
         print(f"\n❌ {e}")
+        if _LAST_CREATED_BP and _LAST_CREATED_BP not in str(e):
+            print(f"   本次备份标签：{_LAST_CREATED_BP}")
+            print(f"   回滚命令：python3 scripts/migrate_session.py --rollback {_LAST_CREATED_BP} --yes")
         sys.exit(1)
     except OSError as e:
         # 磁盘满 / 权限不足：同样给人话，不要甩 traceback
         print(f"\n❌ 文件操作失败：{e}")
+        if _LAST_CREATED_BP:
+            print(f"   本次备份标签：{_LAST_CREATED_BP}（可用 --rollback {_LAST_CREATED_BP} 回滚）")
         sys.exit(1)
     except (AttributeError, TypeError) as e:
         print(f"\n❌ 操作失败（{type(e).__name__}）：{e}")
         sys.exit(1)
     except sqlite3.Error as e:
-        # 跨库 INSERT 撞上目标库新增的 NOT NULL 无默认值列等情况：
-        # 给可操作提示而不是 traceback
         print(f"\n❌ 数据库写入失败：{e}")
-        print("   常见原因：目标版本库结构比源版本新（多了 NOT NULL 且无默认值的列）。")
-        print("   处理：用 --rollback <备份标签> 回滚，或先用 --backups 查看备份。")
+        print("   常见原因：表或列缺失（新旧版本结构差异）、NOT NULL 无默认值约束冲突、库文件被锁定等。")
+        if _LAST_CREATED_BP:
+            print(f"   处理：用 --rollback {_LAST_CREATED_BP} 回滚本次操作（备份标签 {_LAST_CREATED_BP}）。")
+        else:
+            print("   处理：先用 --backups 查看备份。")
         sys.exit(1)
     except KeyboardInterrupt:
         print("\n已中断")
